@@ -139,7 +139,7 @@ void apply_host_options() {
 void apply_host_menu() {
     if (int player = net_server_take_host_kick()) {
         log_write("Jugador %d expulsado desde el menú F2 del juego", player);
-        net_server_kick(player);  // puede volver a conectarse
+        net_server_kick(player);  // puede volver a conectarse en un minuto
     }
     proto::HostMenu menu;
     if (!net_server_take_host_menu(menu)) return;
@@ -353,6 +353,7 @@ void draw_connection_card() {
     case ModState::outdated: status_dot(k_orange, T("Game mod: update it", "Mod del juego: actualízalo")); break;
     case ModState::not_installed: status_dot(k_red, T("Game mod: NOT installed", "Mod del juego: NO instalado")); break;
     case ModState::game_not_found: status_dot(k_red, T("MCC not found in Steam", "No se encontró MCC en Steam")); break;
+    case ModState::foreign: status_dot(k_red, T("Game mod: another mod's VERSION.dll", "Mod del juego: VERSION.dll de otro mod")); break;
     }
     ImGui::SameLine(0, 18);
     status_dot(k_green, T("4 players: built in", "4 jugadores: integrado"));  // los pone el mod del juego
@@ -402,8 +403,18 @@ void draw_connection_card() {
     ImGui::SameLine();
     ImGui::BeginDisabled(g_status.mcc_open || !game_found || g_status.mod == ModState::installed);
     if (ui_halo_button("install_mod", ImVec2(230, 46), k_blue)) {
+        // Si en la carpeta hay un VERSION.dll de otro mod, se pregunta antes de reemplazarlo (se perdería).
+        bool go = g_status.mod != ModState::foreign ||
+                  MessageBoxW(g_window,
+                              T(L"The game folder already has a VERSION.dll from another mod. Installing Co Op "
+                                L"Evolved replaces it and that mod stops working.\n\nReplace it?",
+                                L"La carpeta del juego ya tiene un VERSION.dll de otro mod. Instalar Co Op Evolved "
+                                L"lo reemplaza y ese mod deja de funcionar.\n\n¿Reemplazarlo?"),
+                              k_title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
         std::wstring error;
-        if (game_install_mod(g_binaries_dir, error)) {
+        if (!go) {
+            // el host decidió no reemplazarlo
+        } else if (game_install_mod(g_binaries_dir, error)) {
             g_status.mod = game_mod_state(g_binaries_dir);
             MessageBoxW(g_window, T(L"Mod installed in the game.", L"Mod instalado en el juego."), k_title,
                         MB_ICONINFORMATION);
@@ -413,7 +424,8 @@ void draw_connection_card() {
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(g_status.mcc_open || !game_found || g_status.mod == ModState::not_installed);
+    ImGui::BeginDisabled(g_status.mcc_open || !game_found || g_status.mod == ModState::not_installed ||
+                         g_status.mod == ModState::foreign);
     {
         if (ui_halo_button("remove_mod", ImVec2(230, 46), k_red)) {
             int answer = MessageBoxW(
@@ -656,7 +668,7 @@ void draw_player_card(int player, float width, float height) {
     ImGui::SameLine();
     ImGui::BeginDisabled(!info.connected);
     if (ui_halo_button("kick", ImVec2(button, 36), k_kick)) {
-        net_server_kick(player);  // puede volver a conectarse
+        net_server_kick(player);  // puede volver a conectarse en un minuto
         g_status.players[index] = PlayerInfo{};
         focus_mcc();
     }
@@ -845,6 +857,17 @@ int host_main(HINSTANCE instance) {
                          error)
                             .c_str(),
                         k_title, MB_ICONWARNING);
+    } else if (auto_install && mod == ModState::foreign) {
+        // No se pisa el VERSION.dll de otro mod: el host decide con "Instalar mod" (pregunta antes).
+        log_write("En la carpeta del juego hay un VERSION.dll de otro mod: no se instaló");
+        MessageBoxW(nullptr,
+                    T(L"The game folder already has a VERSION.dll from another mod, so Co Op Evolved was not "
+                      L"installed.\n\nTo play Co Op Evolved, press \"Install mod\" in the panel (it replaces that "
+                      L"file).",
+                      L"La carpeta del juego ya tiene un VERSION.dll de otro mod, así que Co Op Evolved no se "
+                      L"instaló.\n\nPara jugar Co Op Evolved, presiona \"Instalar mod\" en el panel (reemplaza ese "
+                      L"archivo)."),
+                    k_title, MB_ICONWARNING);
     }
 
     net_server_set_fps(g_settings.fps);

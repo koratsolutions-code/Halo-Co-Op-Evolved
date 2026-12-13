@@ -202,10 +202,12 @@ allow `CoOpEvolved.exe` in *Windows Firewall → Allow an app*.
 At the top: the **Host a game | Join a game** tabs and the language. Then **Connection** (your Radmin IP, status,
 Open MCC, video FPS), **Options** and the **Admin panel**, laid out like the split screen: one card per player. Each connected friend shows their name, IP,
 how many control updates per second arrive (about 250 is normal) and the video they receive.
-**Kick** disconnects them (they can reconnect). The panel remembers your nickname, armor color, skin, language,
+**Kick** disconnects them (they can reconnect after a minute). The panel remembers your nickname, armor color, skin, language,
 FPS and name settings in `coopevolved-host.ini`, next to `CoOpEvolved.exe`.
 
 ### Common problems
+- **"Game mod: another mod's VERSION.dll":** the game folder has a `VERSION.dll` from another mod, so Co Op Evolved
+  did not overwrite it. Press **Install mod** to replace it (that other mod stops working).
 - **Normal MCC does not start (error 0xc000007b, Easy Anti-Cheat "untrusted system file"):** the mod is still in
   the game. Press **Remove mod** in the host panel with MCC closed (see *Playing normal MCC*).
 - **The game does not have the players it should:** the number is set when the mission starts from the MCC

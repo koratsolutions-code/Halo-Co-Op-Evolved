@@ -40,6 +40,9 @@ constexpr int k_clone_slots = 16;  // una por skin (la 0, Master Chief, no se us
 static_assert(k_skin_count <= k_clone_slots, "el desvío reserva 16 copias");
 volatile int64_t g_first_clone_index = 0x7FFFFFFFFFFFFFFF;
 volatile uint64_t g_clone_data[k_clone_slots] = {};
+// Dentro del desvío: la lista de tags con la que valen las copias (0 = ninguna). Cada carga de halo1.dll trae un
+// desvío nuevo con la suya en 0.
+volatile uint64_t* g_expected_list = nullptr;
 // Mientras el juego crea el cuerpo de un jugador con skin: el índice de Master Chief da la copia de su skin, así el
 // cuerpo nace con el modelo y las animaciones de la skin. Tiene que nacer con ella: el juego reserva el espacio de los
 // huesos de un cuerpo al crearlo, y uno nacido como Chief (19 huesos) no tiene sitio para los de otro modelo (el
@@ -80,7 +83,7 @@ bool hook_tag_lookup() {
         log_write("Skins: esta versión de MCC no coincide con la esperada, skins desactivadas");
         return false;
     }
-    uint8_t* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 128, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    uint8_t* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 256, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
     if (!stub) return false;
     uint8_t* p = stub;
     auto put = [&](std::initializer_list<uint8_t> list) { for (uint8_t b : list) *p++ = b; };
@@ -92,17 +95,35 @@ bool hook_tag_lookup() {
     put({0x48, 0xB8}); put64(uint64_t(&g_override_data));      // mov rax, &copia que lo sustituye
     put({0x48, 0x8B, 0x00});                                   // mov rax, [rax]
     put({0xC3});                                               // ret
+    // Saltos cortos hacia "original" (se completan al final).
+    uint8_t* to_original[3];
+    int jumps = 0;
+    auto jump_to_original = [&](uint8_t opcode) { put({opcode, 0x00}); to_original[jumps++] = p - 1; };
     put({0x48, 0xB8}); put64(uint64_t(&g_first_clone_index));  // copias: mov rax, &primer índice
     put({0x48, 0x2B, 0x10});                                   // sub rdx, [rax]
     put({0x48, 0x83, 0xFA, 0x10});                             // cmp rdx, 16
-    put({0x73, 0x14});                                         // jae original
+    jump_to_original(0x73);                                    // jae original
+    // Solo mientras el juego usa nuestra lista: si empezó a cargar otra misión, las copias ya no valen (sus
+    // referencias son de la misión anterior) aunque el hilo de las skins todavía no se haya enterado.
+    put({0x48, 0xB8}); put64(uint64_t(g_halo1 + k_tag_list_rva));  // mov rax, &lista del juego
+    put({0x48, 0x8B, 0x00});                                       // mov rax, [rax]
+    put({0x48, 0x3B, 0x05}); uint8_t* expected_disp = p; p += 4;   // cmp rax, [rip + lista esperada]
+    jump_to_original(0x75);                                        // jne original
     put({0x48, 0xB8}); put64(uint64_t(&g_clone_data[0]));      // mov rax, &copias
     put({0x48, 0x8B, 0x04, 0xD0});                             // mov rax, [rax + rdx*8]
     put({0x48, 0x85, 0xC0});                                   // test rax, rax
-    put({0x74, 0x01});                                         // jz original
+    jump_to_original(0x74);                                    // jz original
     put({0xC3});                                               // ret
+    for (int j = 0; j < jumps; ++j) *to_original[j] = uint8_t(p - (to_original[j] + 1));
     put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});                 // original: jmp [rip]
     uint8_t* trampoline_slot = p;
+    put64(0);
+    // Lista esperada: la pone install_clones (0 = ninguna, nunca se entregan copias). Alineada a 8 para que el
+    // hilo de las skins la cambie de una sola escritura.
+    while ((p - stub) % 8) *p++ = 0xCC;
+    int32_t displacement = int32_t(p - (expected_disp + 4));
+    memcpy(expected_disp, &displacement, 4);
+    g_expected_list = reinterpret_cast<volatile uint64_t*>(p);
     put64(0);
     void* target = reinterpret_cast<void*>(g_halo1 + k_tag_lookup_rva);
     void* trampoline = nullptr;
@@ -110,7 +131,7 @@ bool hook_tag_lookup() {
     if (status == MH_OK) {
         uint64_t address = uint64_t(trampoline);
         memcpy(trampoline_slot, &address, 8);
-        FlushInstructionCache(GetCurrentProcess(), stub, 128);
+        FlushInstructionCache(GetCurrentProcess(), stub, 256);
         status = MH_EnableHook(target);
     }
     if (status != MH_OK) log_write("Skins: no se pudo desviar la búsqueda de tags (%s)", MH_StatusToString(status));
@@ -126,15 +147,38 @@ struct Tags {
     uintptr_t entry(size_t index) const { return list + index * k_entry_size; }
 };
 
+// Cabecera del bloque de datos de los tags (igual que en el .map): +0x00 puntero a la lista, +0x08 checksum de la
+// misión, +0x0C cantidad de tags, +0x24 firma "tags". La cantidad sale de la cabecera: contar entradas hasta la
+// primera con el índice fuera de orden se quedaba corto (b30: 3605 contados, 3715 en la cabecera del .map) y las
+// copias de las skins usaban índices de tags reales del juego.
+constexpr size_t k_header_checksum = 0x08, k_header_count = 0x0C, k_header_signature = 0x24;
+constexpr uint32_t k_tags_signature = 0x74616773;  // "tags"
+
 bool read_tags(uintptr_t list, Tags& tags) {
     uintptr_t data = read_as<uintptr_t>(g_halo1 + k_tag_data_rva);
     if (!list || !data || list != data + 0x28) return false;
+    if (read_as<uint32_t>(data) != k_tag_base + 0x28 ||
+        read_as<uint32_t>(data + k_header_signature) != k_tags_signature)
+        return false;
+    uint32_t count = read_as<uint32_t>(data + k_header_count);
+    if (count == 0 || count >= 0x7FF0) return false;
+    // La primera entrada tiene que estar escrita y la última, en memoria legible.
+    uint32_t last = 0;
+    if ((read_as<uint32_t>(list + 12, 0xFFFFFFFF) & 0xFFFF) != 0 ||
+        !safe_read(list + (count - 1) * k_entry_size, &last, sizeof(last)))
+        return false;
     tags.list = list;
     tags.base = data;
-    tags.count = 0;
-    while (tags.count < 0x7FF0 && (read_as<uint32_t>(tags.entry(tags.count) + 12, 0xFFFFFFFF) & 0xFFFF) == tags.count)
-        ++tags.count;
-    return tags.count > 0;
+    tags.count = count;
+    return true;
+}
+
+// Identifica la misión cargada en ese bloque (cambia si el juego carga otra en la misma memoria).
+uint64_t mission_key(uintptr_t list) {
+    uintptr_t data = list ? list - 0x28 : 0;
+    return data ? (uint64_t(read_as<uint32_t>(data + k_header_checksum)) << 32) |
+                      read_as<uint32_t>(data + k_header_count)
+                : 0;
 }
 
 uintptr_t find_tag(const Tags& tags, uint32_t cls, const char* name) {
@@ -191,6 +235,7 @@ struct Mission {
     size_t model_offset = 0, animations_offset = 0;  // dentro de la definición
     uint16_t available = 0;
     Look looks[k_skin_count]{};
+    uint64_t key = 0;        // mission_key de la lista del juego
     uintptr_t our_list = 0;  // 0 = todavía no puesta
     int wanted[4] = {};      // última skin pedida por cada jugador (para el log)
 } g_mission;
@@ -244,6 +289,7 @@ bool find_variant(const Tags& tags, const Look& look, const char* prefix, uint8_
 }
 
 void load_mission(uintptr_t list) {
+    if (g_expected_list) *g_expected_list = 0;
     g_first_clone_index = 0x7FFFFFFFFFFFFFFF;
     g_chief_index = -1;
     for (auto& data : g_clone_data) data = 0;
@@ -255,6 +301,7 @@ void load_mission(uintptr_t list) {
     }
     g_mission = Mission{};
     g_mission.list = list;
+    g_mission.key = mission_key(list);
     g_available = 0;
     Tags tags;
     if (!read_tags(list, tags)) return;
@@ -308,7 +355,11 @@ void load_mission(uintptr_t list) {
     g_chief_id = m.chief_id;
     g_chief_index = int64_t(m.chief_id & 0xFFFF);
     g_available = m.available;
-    log_write("Skins: misión con %zu tags; skins disponibles: Master Chief,%s", tags.count, names);
+    size_t in_order = 0;  // solo para el log: entradas seguidas con su índice en orden
+    while (in_order < tags.count && (read_as<uint32_t>(tags.entry(in_order) + 12, 0xFFFFFFFF) & 0xFFFF) == in_order)
+        ++in_order;
+    log_write("Skins: misión con %zu tags (%zu en orden); skins disponibles: Master Chief,%s", tags.count, in_order,
+              names);
 }
 
 // Pone la lista ampliada con una copia por cada skin de la misión (la primera vez que alguien usa una skin).
@@ -345,8 +396,12 @@ bool install_clones() {
         g_clone_data[s] = clones + s * k_clone_size;
         g_fake_id[s] = fake_id[s];
     }
-    g_first_clone_index = int64_t(m.count + 1);  // desde ya el desvío entrega las copias que tengan dirección
+    // El desvío entrega las copias que tengan dirección cuando el juego ya use esta lista.
+    if (!g_expected_list) return false;
+    *g_expected_list = list;
+    g_first_clone_index = int64_t(m.count + 1);
     if (!safe_write(g_halo1 + k_tag_list_rva, &list, sizeof(list))) {
+        *g_expected_list = 0;
         g_first_clone_index = 0x7FFFFFFFFFFFFFFF;
         log_write("Skins: no se pudo poner la lista de tags con las copias");
         return false;
@@ -484,7 +539,9 @@ void on_halo1_loaded(uintptr_t base) {
 void skins_start() {
     halo1_load_subscribe(&on_halo1_loaded);
     std::thread([] {
-        ULONGLONG retry_at = 0;
+        ULONGLONG retry_at = 0, stable_since = 0;
+        uintptr_t stable_list = 0;
+        uint64_t stable_key = 0;
         while (!g_disabled) {
             Sleep(50);
             uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"halo1.dll"));
@@ -498,14 +555,27 @@ void skins_start() {
                 if (g_mission.list) load_mission(0);
                 continue;
             }
-            // El juego cargó (o recargó) una misión: otra lista, o volvió a poner la suya en vez de la nuestra.
-            // Mientras carga puede faltar algo: se reintenta cada segundo.
-            bool reload = list != g_mission.list && list != g_mission.our_list;
-            if (g_mission.our_list && list == g_mission.list) reload = true;
-            if (!g_mission.ok && GetTickCount64() >= retry_at) reload = true;
-            if (reload) {
-                load_mission(list);
-                retry_at = GetTickCount64() + 1000;
+            // El juego cargó (o recargó) una misión: otra lista, la suya en vez de la nuestra, u otra misión en la
+            // misma memoria (cambia la cabecera). Lo viejo se olvida enseguida, pero la misión nueva se lee recién
+            // cuando lleva un segundo sin cambiar (mientras carga, la cabecera y la lista pueden estar a medias).
+            uintptr_t game_list = list == g_mission.our_list ? g_mission.list : list;
+            uint64_t key = mission_key(game_list);
+            bool changed = (list != g_mission.list && list != g_mission.our_list) ||
+                           (g_mission.our_list && list == g_mission.list) || key != g_mission.key;
+            ULONGLONG now = GetTickCount64();
+            if (changed) {
+                if (g_mission.list) load_mission(0);  // deja de entregar copias de la misión anterior
+                if (game_list != stable_list || key != stable_key) {
+                    stable_list = game_list;
+                    stable_key = key;
+                    stable_since = now;
+                }
+                if (now - stable_since < 1000) continue;
+                load_mission(game_list);
+                retry_at = now + 1000;
+            } else if (!g_mission.ok && now >= retry_at) {
+                load_mission(game_list);
+                retry_at = now + 1000;
             }
             if (!g_mission.ok) continue;
             proto::VideoConfig config;

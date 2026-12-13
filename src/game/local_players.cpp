@@ -187,9 +187,12 @@ bool __fastcall hooked_user_id(void* manager, int64_t* id, wchar_t* name, int si
         proto::VideoConfig config;
         wchar_t fallback[16];
         swprintf(fallback, 16, L"Player %d", index + 1);
-        int written = 0;
-        if (video_config(config) && config.names[index][0])
-            written = MultiByteToWideChar(CP_UTF8, 0, config.names[index], -1, name, size / 2);
+        int written = 0, room = size / 2 - 1;  // sin contar el '\0', que se pone abajo
+        // Largo con strnlen: el nombre llega de un paquete local y podría no terminar en '\0'.
+        if (room > 0 && video_config(config) && config.names[index][0])
+            written = MultiByteToWideChar(CP_UTF8, 0, config.names[index],
+                                          int(strnlen(config.names[index], proto::k_nickname_size)), name, room);
+        if (written > 0) name[written] = L'\0';
         if (written <= 0) wcsncpy_s(name, size / 2, fallback, _TRUNCATE);
     }
     return true;

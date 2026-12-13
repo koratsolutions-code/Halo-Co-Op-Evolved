@@ -3,7 +3,8 @@
 
 // Instalación del DLL del juego (VERSION.dll) en la carpeta de MCC, buscada en las bibliotecas de Steam.
 
-enum class ModState { game_not_found, not_installed, outdated, installed };
+// foreign: hay un VERSION.dll de otro mod (no se pisa sin preguntar).
+enum class ModState { game_not_found, not_installed, outdated, installed, foreign };
 
 std::wstring game_binaries_dir();             // ...\mcc\binaries\win64, o vacío si no se encontró MCC
 ModState game_mod_state(const std::wstring& binaries_dir);

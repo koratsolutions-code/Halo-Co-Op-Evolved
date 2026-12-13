@@ -50,6 +50,29 @@ proto::HostMenu g_host_menu;  // con g_mutex
 bool g_host_menu_pending = false;
 int g_host_kick = 0;  // con g_mutex
 
+// Expulsados hace poco (con g_mutex): su IP no puede volver a entrar durante un minuto. Sin contraseña, así un
+// desconocido de la red de Radmin no vuelve a tomar el lugar apenas lo echan; un amigo puede volver al rato.
+constexpr ULONGLONG k_kick_block_ms = 60000;
+struct Blocked {
+    uint32_t ip = 0;
+    ULONGLONG until = 0;
+} g_blocked[8];
+
+bool blocked(const sockaddr_in& from) {
+    ULONGLONG now = GetTickCount64();
+    for (const Blocked& b : g_blocked)
+        if (b.ip == from.sin_addr.s_addr && now < b.until) return true;
+    return false;
+}
+
+void block(const sockaddr_in& from) {
+    Blocked* slot = &g_blocked[0];  // el que vence antes se reemplaza
+    for (Blocked& b : g_blocked)
+        if (b.ip == from.sin_addr.s_addr || b.until < slot->until) slot = &b;
+    slot->ip = from.sin_addr.s_addr;
+    slot->until = GetTickCount64() + k_kick_block_ms;
+}
+
 // El nombre llega tal cual de la red: se deja solo UTF-8 válido (sin cortar una letra por la mitad) y sin
 // caracteres de control, para que el log, el panel y los nombres sobre los personajes no muestren basura.
 void clean_nickname(char* name, size_t size) {
@@ -177,6 +200,8 @@ void handle_hello(const proto::Hello& hello, const sockaddr_in& from) {
 
     if (hello.version != proto::k_version) {
         welcome.reason = proto::Reason::bad_version;
+    } else if (blocked(from)) {
+        welcome.reason = proto::Reason::kicked;
     } else if (index < 0 || index >= k_remote_players) {
         welcome.reason = proto::Reason::bad_player;
     } else {
@@ -235,6 +260,8 @@ void handle_mouse_look(const proto::MouseLook& look, const sockaddr_in& from) {
     if (index < 0) return;
     Slot& slot = g_slots[index];
     slot.last_seen = GetTickCount64();
+    // Totales inválidos (NaN, infinito) no se guardan: si no, todas las diferencias siguientes darían NaN.
+    if (!std::isfinite(look.yaw_total) || !std::isfinite(look.pitch_total)) return;
     if (slot.look_started && look.sequence <= slot.look_sequence && slot.look_sequence - look.sequence < 1000) return;
     double yaw = look.yaw_total - slot.yaw_total, pitch = look.pitch_total - slot.pitch_total;
     bool first = !slot.look_started;
@@ -276,8 +303,10 @@ void server_thread() {
                     break;
                 case proto::Type::ping:
                     if (auto* m = proto::as<proto::Ping>(buffer, size)) {
+                        // Solo se contesta a jugadores conectados: el cliente recién manda pings tras el welcome.
                         int index = slot_of(from);
-                        if (index >= 0) g_slots[index].last_seen = GetTickCount64();
+                        if (index < 0) break;
+                        g_slots[index].last_seen = GetTickCount64();
                         proto::Pong pong;
                         pong.client_time_us = m->client_time_us;
                         bool game = g_video_status_time && GetTickCount64() - g_video_status_time < 3000;
@@ -484,5 +513,6 @@ void net_server_kick(int player) {
     if (!g_slots[index].connected) return;
     proto::Kicked kicked;
     send_to(g_slots[index].address, kicked);
+    block(g_slots[index].address);
     release_slot(index, "expulsado por el host");
 }

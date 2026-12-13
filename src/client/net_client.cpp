@@ -52,7 +52,7 @@ const char* reason_text(proto::Reason reason) {
     case proto::Reason::slot_taken: return T("That player is already taken by someone else. Pick another number.", "Ese jugador ya está ocupado por otra persona. Elige otro número.");
     case proto::Reason::bad_version: return T("Your client and the host's are different versions. Update both.", "Tu cliente y el del host son de versiones distintas. Actualicen los dos.");
     case proto::Reason::bad_player: return T("Invalid player number (it must be 2, 3 or 4).", "Número de jugador inválido (tiene que ser 2, 3 o 4).");
-    case proto::Reason::kicked: return T("The host kicked you. You can connect again.", "El host te expulsó. Puedes volver a conectarte.");
+    case proto::Reason::kicked: return T("The host kicked you. You can connect again in a minute.", "El host te expulsó. Puedes volver a conectarte en un minuto.");
     case proto::Reason::host_closed: return T("The host closed Co Op Evolved.", "El host cerró Co Op Evolved.");
     default: return T("Connection refused.", "Conexión rechazada.");
     }

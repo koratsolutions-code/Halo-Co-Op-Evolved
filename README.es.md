@@ -207,10 +207,12 @@ Arriba: las pestañas **Crear partida | Unirse** y el idioma. Después **Conexi�
 MCC, FPS del video), **Opciones** y el **Panel de admin**, ordenado como la pantalla dividida: una tarjeta por
 jugador. Cada amigo conectado muestra su nombre,
 su IP, cuántos controles por segundo llegan (unos 250 es lo normal) y el video que recibe. **Expulsar** lo
-desconecta (puede volver a conectarse). El panel guarda tu nickname, tu color de armadura, tu skin, el idioma,
+desconecta (puede volver a conectarse al cabo de un minuto). El panel guarda tu nickname, tu color de armadura, tu skin, el idioma,
 los FPS y lo de los nombres en `coopevolved-host.ini`, junto a `CoOpEvolved.exe`.
 
 ### Problemas comunes
+- **"Mod del juego: VERSION.dll de otro mod":** la carpeta del juego tiene un `VERSION.dll` de otro mod, así que Co
+  Op Evolved no lo reemplazó. Presiona **Instalar mod** para reemplazarlo (ese otro mod deja de funcionar).
 - **MCC normal no abre (error 0xc000007b, Easy Anti-Cheat "archivo de sistema no confiable"):** el mod sigue en
   el juego. Presiona **Quitar mod** en el panel del host con MCC cerrado (ver *Jugar MCC normal*).
 - **El juego no tiene los jugadores que debería:** la cantidad se fija al empezar la misión desde el menú de

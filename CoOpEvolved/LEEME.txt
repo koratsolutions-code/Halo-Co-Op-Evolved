@@ -52,7 +52,7 @@ Necesitas: MCC 1.3528 en Steam, una GPU NVIDIA, Radmin VPN y unos 10 Mbps de sub
   - Color de armadura: los colores de Halo CE, "Más colores..." (cualquier color) y
     "Arcoíris (Gaylo)".
   - Panel de admin, una tarjeta por jugador: nombre, IP, controles por segundo y video de cada amigo.
-    "Mover": prueba los controles de ese jugador.  "Expulsar": lo desconecta.
+    "Mover": prueba los controles de ese jugador.  "Expulsar": lo desconecta (puede volver al cabo de un minuto).
   - "Skin": verte como otro personaje (Marine, Elite...) y seguir siendo Master Chief.
     Solo sirven las skins de la misión cargada. Una skin nueva se ve al reaparecer.
 

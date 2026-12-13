@@ -1,4 +1,5 @@
 #include "coop_follow.h"
+#include "cinematic.h"
 #include "extra_vehicles.h"
 #include "halo1_load.h"
 #include "halo1_players.h"
@@ -64,6 +65,7 @@ constexpr size_t k_position_offset = 0x18;  // biped: posición (pies)
 // Velocidad (3 floats). Los datos de objeto de MCC son los del Halo de PC corridos 0x44 (posición 0x5C -> 0x18,
 // centro 0xA0 -> 0x5C, vehículo 0x11C -> 0xD8): la velocidad, 0x68 en PC, queda en 0x24.
 constexpr size_t k_velocity_offset = 0x24;
+constexpr size_t k_forward_offset = 0x30;  // biped: hacia dónde mira el cuerpo (vector unitario)
 
 using EvalFn = void(__fastcall*)(int16_t, int, uint8_t);
 using TeleportFn = void(__fastcall*)(uint32_t, uint16_t, uint8_t);
@@ -212,6 +214,8 @@ void __fastcall hooked_enter(uint32_t unit, uint32_t vehicle, const char* seat) 
     if (follower < 0 || biped_handle(follower) == k_none) return;
     char name[32] = {};
     if (!safe_read(reinterpret_cast<uintptr_t>(seat), name, sizeof(name) - 1)) return;
+    // Cápsula criogénica de The Pillar of Autumn: un solo asiento, ya ocupado por J1/J2. No se intenta.
+    if (_strnicmp(name, "CT-", 3) == 0) return;
     const char* used = nullptr;
     if (seat_beside(follower, vehicle, name, &used))
         log_write("J3/J4: el guion subió a J%d al asiento %s: J%d al %s", follower - 1, name, follower + 1, used);
@@ -359,7 +363,8 @@ bool seat_beside(int follower, uint32_t vehicle, const char* leader_seat, const 
     uint32_t handle = biped_handle(follower);
     uintptr_t unit = halo1_player_biped(follower);
     if (handle == k_none || !unit) return false;
-    EnterFn enter = g_original_enter ? g_original_enter : reinterpret_cast<EnterFn>(g_halo1.load() + k_enter_rva);
+    EnterFn enter = g_original_enter;  // sin desvío (otra versión de halo1.dll): no se llama a una dirección fija
+    if (!enter) return false;
     const SeatPair* pair = seat_pair(leader_seat);
     const char* same[3] = {leader_seat, nullptr, nullptr};
     for (const char* seat : pair ? pair->followers : same) {
@@ -458,10 +463,10 @@ bool add_middle_seats(uintptr_t halo1) {
 
 // Solo del hilo del juego, por seguidor y por aparecer: ya se intentó sentarlo (g_held está arriba).
 bool g_seat_tried[4] = {};
+bool g_cryo_held[4] = {};  // hilo del juego: esperó sobre la cápsula criogénica de su compañero
 
 void suspend(uint32_t unit, bool suspended) {
-    SuspendFn fn = g_original_suspend ? g_original_suspend : reinterpret_cast<SuspendFn>(g_halo1.load() + k_suspend_rva);
-    fn(unit, suspended ? 1 : 0);
+    if (g_original_suspend) g_original_suspend(unit, suspended ? 1 : 0);  // sin desvío: otra versión, nada
 }
 
 // Desde el hilo del juego (coop_follow_game_tick). Devuelve true cuando terminó con este seguidor:
@@ -485,8 +490,14 @@ bool arrive(int follower, int leader) {
             // Viaja escondido con su compañero: donde aparecen J3/J4 en los mapas originales (por ejemplo, la playa
             // de The Silent Cartographer, adonde llegan los Pelican) los enemigos los matan antes de que lleguen.
             // El centro del cuerpo está siempre en coordenadas del mundo (la posición de alguien sentado, no).
+            // En la cápsula criogénica del principio de The Pillar of Autumn (asiento "CT-driver") el cuerpo escondido
+            // tapaba la salida y nadie podía moverse: ahí espera por encima de la cápsula, fuera del camino, y aparece
+            // afuera junto a su compañero cuando él sale y camina.
+            bool cryo = _strnicmp(seat, "CT-", 3) == 0;
+            if (cryo) g_cryo_held[follower] = true;
             static const float k_still[3] = {};
-            float position[3] = {state[leader].center[0], state[leader].center[1], state[leader].center[2] - 0.5f};
+            float position[3] = {state[leader].center[0], state[leader].center[1],
+                                 state[leader].center[2] + (cryo ? 3.0f : -0.5f)};
             safe_write(follower_unit + k_velocity_offset, k_still, sizeof(k_still));
             safe_write(follower_unit + k_position_offset, position, sizeof(position));
             return false;
@@ -513,6 +524,37 @@ bool arrive(int follower, int leader) {
     float spot[3];
     int beside = leader;
     if (!trail_spot(follower, leader, state, spot, &beside)) {
+        // Con solo dos puntos de inicio, el juego puede hacerlo aparecer encima de J1 o J2 (en The Pillar of Autumn,
+        // en la misma cápsula). Congelado ahí, el otro queda atrapado dentro de él y no puede caminar, así que nunca
+        // dejaría el rastro que se espera. Entonces se lo pone ya mismo delante de ese jugador (hacia donde mira:
+        // al aparecer, el juego lo deja mirando hacia el espacio libre), un poco a un lado para que J3 y J4 no caigan
+        // en el mismo lugar, y nadie queda congelado.
+        // Si esperó sobre la cápsula criogénica, su compañero acaba de salir de ella: también va delante de él.
+        if ((!g_held[follower] || g_cryo_held[follower]) && follower_unit) {
+            int under = g_cryo_held[follower] ? leader : -1;
+            for (int other = 0; other < 2 && under < 0; ++other)  // solo J1 y J2: J3/J4 se acomodan solos
+                if (other != follower && state[other].alive &&
+                    flat_distance(state[follower].position, state[other].position) < 1.0f &&
+                    std::fabs(state[follower].position[2] - state[other].position[2]) < 2.0f)
+                    under = other;
+            uintptr_t under_unit = under >= 0 ? halo1_player_biped(under) : 0;
+            float forward[3] = {};
+            if (under_unit && safe_read(under_unit + k_forward_offset, forward, sizeof(forward))) {
+                float length = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1]);
+                if (length > 0.1f) {
+                    float fx = forward[0] / length, fy = forward[1] / length;
+                    float side = follower == 2 ? -0.6f : 0.6f;  // J3 a la izquierda, J4 a la derecha
+                    const float* base = state[under].position;
+                    float front[3] = {base[0] + fx * 1.3f - fy * side, base[1] + fy * 1.3f + fx * side, base[2]};
+                    if (place_at(follower, front)) {
+                        if (g_held[follower] && follower_handle != k_none) suspend(follower_handle, false);
+                        g_held[follower] = g_cryo_held[follower] = false;
+                        log_write("J3/J4: J%d apareció encima de J%d: se pone delante de él", follower + 1, under + 1);
+                        return true;
+                    }
+                }
+            }
+        }
         if (!g_held[follower] && follower_handle != k_none) {
             suspend(follower_handle, true);
             g_held[follower] = true;
@@ -524,6 +566,7 @@ bool arrive(int follower, int leader) {
         suspend(follower_handle, false);
         g_held[follower] = false;
     }
+    g_cryo_held[follower] = false;
     if (place_at(follower, spot))
         log_write("J3/J4: J%d aparece junto a J%d (donde estuvo hace poco)", follower + 1, beside + 1);
     return true;
@@ -582,17 +625,51 @@ void spawn_watch() {
     }
 }
 
+// ---- Cápsula criogénica de The Pillar of Autumn ----
+// En cooperativo el guion de la misión (fast_setup) se salta al técnico: mete a J1/J2 en las cápsulas, las abre en una
+// cinemática corta y los baja con unit_exit_vehicle. Con 3-4 jugadores J1/J2 quedaban sentados sin poder moverse
+// (la causa no está confirmada: probablemente J3/J4, que aparecen en los mismos dos puntos de inicio, dentro de las
+// cápsulas). Si después de la cinemática J1/J2 siguen en un asiento "CT-" (el de la cápsula), se los baja. Bajarse es
+// una animación de un par de segundos en la que sigue sentado: cada intento espera 4 s (pedirlo de nuevo antes la
+// volvería a empezar), y como mucho 3. Para entonces J3/J4 ya esperan sobre la cápsula (ver arrive).
+void free_from_cryo(const Halo1Player state[4]) {
+    static ULONGLONG since[2] = {};
+    static int tries[2] = {};
+    if (!g_original_exit) return;  // sin desvío (otra versión de halo1.dll): no se toca nada
+    bool cinematic = cinematic_now();
+    for (int p = 0; p < 2; ++p) {
+        uintptr_t unit = state[p].alive ? halo1_player_biped(p) : 0;
+        uint32_t vehicle = k_none, handle = biped_handle(p);
+        char seat[32];
+        if (cinematic || !unit || handle == k_none || !seat_of(unit, &vehicle, seat) || _strnicmp(seat, "CT-", 3) != 0) {
+            since[p] = 0;
+            if (!unit || handle == k_none) tries[p] = 0;
+            continue;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (!since[p]) since[p] = now;
+        if (now - since[p] < (tries[p] ? 4000u : 1500u) || tries[p] >= 3) continue;
+        since[p] = now;
+        ++tries[p];
+        g_original_exit(handle);
+        log_write("Cápsula: J%d seguía dentro después de la cinemática: se lo baja (intento %d)", p + 1, tries[p]);
+    }
+}
+
 }  // namespace
 
 void coop_follow_game_tick() {
     extra_vehicles_game_tick(g_halo1, mission_players());
     if (g_map_has_four || mission_players() < 3) return;
     Halo1Player state[4];
-    if (halo1_players_read(state)) record_trails(state);
+    if (halo1_players_read(state)) {
+        record_trails(state);
+        free_from_cryo(state);
+    }
     for (int follower = 2; follower < 4; ++follower) {
         int leader = g_arrive_leader[follower];
         if (leader < 0) {
-            g_seat_tried[follower] = g_held[follower] = false;
+            g_seat_tried[follower] = g_held[follower] = g_cryo_held[follower] = false;
             continue;
         }
         if (arrive(follower, leader)) g_arrive_leader[follower].compare_exchange_strong(leader, -1);

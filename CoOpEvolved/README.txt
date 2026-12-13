@@ -48,7 +48,7 @@ You need: MCC 1.3528 on Steam, an NVIDIA GPU, Radmin VPN and about 10 Mbps of up
     Takes effect when a mission starts; your MCC settings are not changed.
   - Armor color: the Halo CE colors, "More colors..." (any color) and "Rainbow (Gaylo)".
   - Admin panel, one card per player: name, IP, inputs per second and video of each friend.
-    "Move": tests that player's controls.  "Kick": disconnects them.
+    "Move": tests that player's controls.  "Kick": disconnects them (they can return after a minute).
   - "Skin": look like another character (Marine, Elite...) while still being Master Chief.
     Only the skins of the loaded mission work. A new skin shows the next time you respawn.
 

@@ -81,11 +81,40 @@ static std::vector<char> read_file(const std::wstring& path) {
     return std::vector<char>(std::istreambuf_iterator<char>(file), {});
 }
 
+// Un VERSION.dll de otro mod no se borra ni se pisa sin preguntar: el nuestro siempre trae el nombre de su log
+// (en UTF-16).
+static bool is_our_dll(const std::vector<char>& data) {
+    static const char16_t k_marker[] = u"coopevolved-juego";
+    const char* marker = reinterpret_cast<const char*>(k_marker);
+    size_t size = sizeof(k_marker) - sizeof(char16_t);
+    return std::search(data.begin(), data.end(), marker, marker + size) != data.end();
+}
+
+// Tamaño y fecha de un archivo, para no leerlo entero si no cambió. Vacío si no existe.
+static std::wstring file_stamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return L"";
+    return std::to_wstring(data.nFileSizeHigh) + L":" + std::to_wstring(data.nFileSizeLow) + L":" +
+           std::to_wstring(data.ftLastWriteTime.dwHighDateTime) + L":" +
+           std::to_wstring(data.ftLastWriteTime.dwLowDateTime);
+}
+
+// El panel la llama cada segundo: los dos DLL (~800 KB) solo se leen y comparan cuando alguno cambió.
 ModState game_mod_state(const std::wstring& binaries_dir) {
     if (binaries_dir.empty()) return ModState::game_not_found;
     std::wstring installed = binaries_dir + L"\\VERSION.dll";
-    if (!exists(installed)) return ModState::not_installed;
-    return read_file(installed) == read_file(bundled_dll()) ? ModState::installed : ModState::outdated;
+    std::wstring installed_stamp = file_stamp(installed);
+    if (installed_stamp.empty()) return ModState::not_installed;
+    static std::wstring cached_key;
+    static ModState cached_state = ModState::not_installed;
+    std::wstring key = installed + L"|" + installed_stamp + L"|" + file_stamp(bundled_dll());
+    if (key == cached_key) return cached_state;
+    std::vector<char> data = read_file(installed);
+    cached_state = data == read_file(bundled_dll()) ? ModState::installed
+                   : is_our_dll(data)                ? ModState::outdated
+                                                     : ModState::foreign;
+    cached_key = key;
+    return cached_state;
 }
 
 bool game_install_mod(const std::wstring& binaries_dir, std::wstring& error) {
@@ -110,14 +139,6 @@ bool game_install_mod(const std::wstring& binaries_dir, std::wstring& error) {
     }
     log_write("Mod instalado en la carpeta del juego");
     return true;
-}
-
-// Un VERSION.dll de otro mod no se borra: el nuestro siempre trae el nombre de su log (en UTF-16).
-static bool is_our_dll(const std::vector<char>& data) {
-    static const char16_t k_marker[] = u"coopevolved-juego";
-    const char* marker = reinterpret_cast<const char*>(k_marker);
-    size_t size = sizeof(k_marker) - sizeof(char16_t);
-    return std::search(data.begin(), data.end(), marker, marker + size) != data.end();
 }
 
 bool game_remove_mod(const std::wstring& binaries_dir, std::wstring& error) {
