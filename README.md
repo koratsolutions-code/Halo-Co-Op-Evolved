@@ -9,9 +9,36 @@ The game runs only once, on the host's PC, with the screen split between the pla
 sends each friend only their part of the screen plus the game sound, and receives their controls back. During
 cutscenes everyone sees the whole screen.
 
+<p align="center">
+  <img src="assets/screenshots/how-it-works.gif" alt="The split screen on the host PC and the part each friend receives" width="640">
+  <br><em>The split screen on the host's PC, and the part each friend gets in full screen</em>
+</p>
+
 It is a single program, `CoOpEvolved.exe`, for everyone: the host chooses **Host a game** and the friends
 **Join a game** with the tabs at the top right. It is in **English** by default; switch to **Español** with the
 **EN | ES** tabs next to them.
+
+## Features
+
+- **The Halo CE campaign with 2, 3 or 4 players**, each on their own screen, with controller or keyboard and mouse.
+- **Friends do not need Halo, Steam or MCC**: only `CoOpEvolved.exe` and Radmin VPN.
+- **Low delay**: video encoded and decoded on the NVIDIA GPU, at 30, 60 or 120 FPS.
+- **Armor colors, skins and names** over every player.
+- **In-game menu (F2)** to reappear, suicide or go to another player when someone gets stuck. The host can also
+  kill, teleport or kick a friend, and decides whether friends can teleport.
+- **Cutscenes and subtitles** for every player.
+- In **English and Spanish**.
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/four-players-pillar-of-autumn.jpg" alt="Four players in The Pillar of Autumn"></td>
+    <td width="50%"><img src="assets/screenshots/riding-in-the-pelican.jpg" alt="One player in full screen, riding in the Pelican"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Four players in The Pillar of Autumn</em></td>
+    <td align="center"><em>One player in full screen, riding in the Pelican</em></td>
+  </tr>
+</table>
 
 ## Download
 
@@ -51,6 +78,11 @@ Nothing else needs installing: the 4 local players are built into the mod, with 
 ---
 
 ## How to play (host)
+
+<p align="center">
+  <img src="assets/screenshots/host-panel-en.png" alt="Host panel" width="860">
+  <br><em>The host panel with two friends connected</em>
+</p>
 
 1. Open `CoOpEvolved.exe` and choose **Host a game** at the top right (it opens in that mode from then on).
    With MCC closed, it finds the game in your Steam libraries and **installs or updates `VERSION.dll` by
@@ -147,6 +179,12 @@ While you play, press **F2** (with the game as the active window) or hold **View
 player 1 full screen (same as F6), names over players, full-screen cutscenes, the subtitle options (including
 **Also in my part**, the subtitle copy in your part with F6) and who is connected. Changes are saved in the panel as if
 you had made them there.
+
+<p align="center">
+  <img src="assets/screenshots/host-menu-en.png" alt="Host F2 menu in the game" width="420">
+  <br><em>The host's F2 menu</em>
+</p>
+
 - Next to each friend: **Reappear** (puts them back on the map), **Teleport** (brings them next to you), **Kill** (their
   character dies and comes back, for someone who is stuck) and **Kick** (it asks first). **Reload Mission** lets in the
   friends who connected late.
@@ -238,6 +276,8 @@ FPS and name settings in `coopevolved-host.ini`, next to `CoOpEvolved.exe`.
   the level loads. The names only work with MCC version 1.3528.
 
 ### Known issues with 4 players
+- Someone is left outside the map, frozen or invisible to the others, usually after a cutscene → **Reappear** in F2. If
+  that is not enough, the host can press **Teleport** next to their name.
 - With remastered graphics only players 1 and 2 are shown → use classic graphics (Tab).
 - Finishing a level with 4 players used to freeze the game; the mod includes a fix, but if it still happens,
   save and restart the mission.
@@ -273,6 +313,11 @@ For players 2, 3 and 4. You do **not** need Halo, Steam or MCC: the game runs on
 5. To leave: **F2 → Disconnect**, or close the window.
 
 ### Keys
+<p align="center">
+  <img src="assets/screenshots/friend-menu-en.jpg" alt="Friend's F2 menu over the game" width="560">
+  <br><em>A friend's F2 menu</em>
+</p>
+
 | Key | What it does |
 |-----|--------------|
 | **F2** | Menu: go to a player, reappear, suicide, armor color, skin, volume, subtitles, sensitivity, controls, disconnect |

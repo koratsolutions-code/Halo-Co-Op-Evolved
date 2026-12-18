@@ -9,9 +9,36 @@ El juego corre una sola vez, en el PC del host, con la pantalla dividida entre l
 Evolved le manda a cada amigo solo su parte de la pantalla más el sonido del juego, y recibe sus controles. Durante
 las cinemáticas todos ven la pantalla entera.
 
+<p align="center">
+  <img src="assets/screenshots/how-it-works.gif" alt="La pantalla dividida en el PC del host y la parte que recibe cada amigo" width="640">
+  <br><em>La pantalla dividida en el PC del host, y la parte que cada amigo ve a pantalla completa</em>
+</p>
+
 Es un solo programa, `CoOpEvolved.exe`, para todos: el host elige **Crear partida** y los amigos **Unirse**, con
 las pestañas de arriba a la derecha. Viene en **inglés** por defecto; cámbialo a **Español** con las pestañas
 **EN | ES** de al lado.
+
+## Características
+
+- **La campaña de Halo CE con 2, 3 o 4 jugadores**, cada uno en su pantalla, con mando o con teclado y mouse.
+- **Los amigos no necesitan Halo, Steam ni MCC**: solo `CoOpEvolved.exe` y Radmin VPN.
+- **Poco retraso**: el video se codifica y decodifica en la GPU NVIDIA, a 30, 60 o 120 FPS.
+- **Colores de armadura, skins y nombres** sobre cada jugador.
+- **Menú en el juego (F2)** para reaparecer, suicidarse o ir junto a otro jugador cuando alguien se atasca. El host
+  también puede matar, teletransportar o expulsar a un amigo, y decide si los amigos pueden teletransportarse.
+- **Cinemáticas y subtítulos** para cada jugador.
+- En **español e inglés**.
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/four-players-pillar-of-autumn.jpg" alt="Cuatro jugadores en The Pillar of Autumn"></td>
+    <td width="50%"><img src="assets/screenshots/riding-in-the-pelican.jpg" alt="Un jugador a pantalla completa, viajando en el Pelican"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Cuatro jugadores en The Pillar of Autumn</em></td>
+    <td align="center"><em>Un jugador a pantalla completa, viajando en el Pelican</em></td>
+  </tr>
+</table>
 
 ## Descarga
 
@@ -51,6 +78,11 @@ No hay que instalar nada más: los 4 jugadores locales vienen integrados en el m
 ---
 
 ## Cómo jugar (host)
+
+<p align="center">
+  <img src="assets/screenshots/host-panel-es.png" alt="Panel del host" width="860">
+  <br><em>El panel del host con dos amigos conectados</em>
+</p>
 
 1. Abre `CoOpEvolved.exe` y elige **Crear partida** arriba a la derecha (desde ahí abre siempre en ese modo).
    Con MCC cerrado, busca el juego en tus bibliotecas de Steam e **instala o actualiza `VERSION.dll` solo**
@@ -148,6 +180,12 @@ para abrir el menú de Co Op Evolved sobre el juego, sin salir de MCC. Tiene tu 
 jugador 1 a pantalla completa (lo mismo que F6), los nombres sobre los jugadores, las cinemáticas completas, las
 opciones de subtítulos (incluida **También en mi parte**, la copia de los subtítulos en tu parte con F6) y quién
 está conectado. Los cambios se guardan en el panel como si los hubieras hecho ahí.
+
+<p align="center">
+  <img src="assets/screenshots/host-menu-es.png" alt="Menú F2 del host en el juego" width="420">
+  <br><em>El menú F2 del host</em>
+</p>
+
 - Junto a cada amigo: **Reaparecer** (lo vuelve a meter en el mapa), **Teletransportar** (lo trae a tu lado), **Matar**
   (su personaje muere y reaparece, para alguien que quedó atascado) y **Expulsar** (pregunta antes). **Recargar misión**
   deja entrar a los amigos que llegaron tarde.
@@ -240,6 +278,8 @@ los FPS y lo de los nombres en `coopevolved-host.ini`, junto a `CoOpEvolved.exe`
   espera unos segundos después de cargar el nivel. Los nombres solo funcionan con MCC versión 1.3528.
 
 ### Problemas conocidos con 4 jugadores
+- Alguien queda fuera del mapa, congelado o invisible para los demás, casi siempre después de una cinemática →
+  **Reaparecer** en F2. Si no basta, el host puede presionar **Teletransportar** junto a su nombre.
 - Con los gráficos remasterizados solo se ven los jugadores 1 y 2 → usa los gráficos clásicos (Tab).
 - Terminar un nivel con 4 jugadores congelaba el juego; el mod trae un arreglo, pero si igual pasa, guarda y
   reinicia la misión.
@@ -277,6 +317,11 @@ Para los jugadores 2, 3 y 4. **No** necesitas Halo, Steam ni MCC: el juego corre
 5. Para salir: **F2 → Desconectar**, o cierra la ventana.
 
 ### Teclas
+<p align="center">
+  <img src="assets/screenshots/friend-menu-es.png" alt="Menú F2 de un amigo" width="420">
+  <br><em>El menú F2 de un amigo</em>
+</p>
+
 | Tecla | Qué hace |
 |-------|----------|
 | **F2** | Menú: ir junto a un jugador, reaparecer, suicidarse, color de armadura, skin, volumen, subtítulos, sensibilidad, controles, desconectar |
