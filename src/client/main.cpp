@@ -47,6 +47,7 @@ UINT g_swap_flags = 0;
 UINT g_width = 0, g_height = 0;
 
 Settings g_settings;
+ULONGLONG g_sensitivity_changed = 0;  // != 0: cuándo se cambió con + / - por última vez y todavía falta guardarla
 char g_host_text[64] = {};
 char g_name_text[proto::k_nickname_size] = {};
 float g_toast_until = 0;
@@ -59,12 +60,15 @@ bool g_has_video = false;
 bool g_show_stats = false;
 bool g_show_menu = false;
 bool g_fullscreen = false;
+bool g_fullscreen_pending = false;  // llegó el video: pasar a pantalla completa en cuanto la ventana no esté minimizada
 WINDOWPLACEMENT g_windowed_placement{sizeof(WINDOWPLACEMENT)};
 
+// Si falla (pasa con el dispositivo gráfico perdido: el driver se reinició o se actualizó), g_target queda en null
+// y no se dibuja; el bucle principal lo detecta al presentar.
 void create_target() {
     ID3D11Texture2D* back = nullptr;
-    g_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back));
-    g_device->CreateRenderTargetView(back, nullptr, &g_target);
+    if (FAILED(g_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return;
+    if (FAILED(g_device->CreateRenderTargetView(back, nullptr, &g_target))) g_target = nullptr;
     back->Release();
 }
 
@@ -160,10 +164,18 @@ void toggle_mute() {
 void change_sensitivity(float factor) {
     g_settings.sensitivity = std::clamp(g_settings.sensitivity * factor, k_min_sensitivity, k_max_sensitivity);
     net_update_settings(g_settings);
-    settings_save(g_settings);
+    // Con + o - mantenida esto se repite muchas veces por segundo, y guardar reescribe todo el .ini en el hilo que
+    // también dibuja el video: lo guarda el bucle principal cuando pasa medio segundo sin cambios.
+    g_sensitivity_changed = GetTickCount64();
     char text[64];
     snprintf(text, sizeof(text), T("Sensitivity: %.2fx", "Sensibilidad: %.2fx"), g_settings.sensitivity);
     toast(text);
+}
+
+// ¿Es la repetición de una tecla que sigue presionada? (lparam de WM_KEYDOWN / WM_SYSKEYDOWN: el bit 30 dice si
+// ya estaba abajo.)
+bool key_repeat(LPARAM lparam) {
+    return (lparam & (LPARAM(1) << 30)) != 0;
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -176,7 +188,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if (g_device && wparam != SIZE_MINIMIZED) {
             if (g_target) g_target->Release();
             g_target = nullptr;
-            g_swap_chain->ResizeBuffers(0, g_width, g_height, DXGI_FORMAT_UNKNOWN, g_swap_flags);
+            HRESULT hr = g_swap_chain->ResizeBuffers(0, g_width, g_height, DXGI_FORMAT_UNKNOWN, g_swap_flags);
+            if (FAILED(hr)) log_write("Direct3D: no se pudo cambiar el tamaño de la imagen (0x%08lX)", hr);
             create_target();
         }
         input_set_captured(false);  // se vuelve a capturar con un clic, ya con el tamaño nuevo
@@ -184,29 +197,38 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_ACTIVATE:
         if (LOWORD(wparam) == WA_INACTIVE) input_set_captured(false);
         return 0;
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
         if (wparam == VK_ESCAPE && input_captured()) {
             input_set_captured(false);
             return 0;
         }
-        if (wparam == VK_F11) set_fullscreen(!g_fullscreen);
-        if (wparam == VK_F1) g_show_stats = !g_show_stats;
-        if (wparam == VK_F3) toggle_mute();
-        if (wparam == VK_F2 && net_status().state == NetState::connected) {
+        // Con la tecla mantenida Windows repite el mensaje: F1, F2, F3 y F11 cambiarían una y otra vez. Valen una
+        // vez por pulsación; + y - sí se repiten.
+        const bool repeat = key_repeat(lparam);
+        if (wparam == VK_F11 && !repeat) set_fullscreen(!g_fullscreen);
+        if (wparam == VK_F1 && !repeat) g_show_stats = !g_show_stats;
+        if (wparam == VK_F3 && !repeat) toggle_mute();
+        if (wparam == VK_F2 && !repeat && net_status().state == NetState::connected) {
             g_show_menu = !g_show_menu;
             if (g_show_menu) input_set_captured(false);
         }
         if (input_captured() && (wparam == VK_OEM_PLUS || wparam == VK_ADD)) change_sensitivity(1.1f);
         if (input_captured() && (wparam == VK_OEM_MINUS || wparam == VK_SUBTRACT)) change_sensitivity(1 / 1.1f);
         break;
+    }
     case WM_SYSKEYDOWN:
         if (wparam == VK_RETURN) {  // Alt+Enter: pantalla completa
-            set_fullscreen(!g_fullscreen);
+            if (!key_repeat(lparam)) set_fullscreen(!g_fullscreen);
             return 0;
         }
         break;
     case WM_SYSCOMMAND:
         if ((wparam & 0xfff0) == SC_KEYMENU) return 0;  // Alt no abre el menú de la ventana
+        // En partida, ni protector de pantalla ni apagar el monitor: SetThreadExecutionState (bucle principal) no
+        // frena el protector, y con mando Windows no ve actividad.
+        if (((wparam & 0xfff0) == SC_SCREENSAVE || (wparam & 0xfff0) == SC_MONITORPOWER) &&
+            net_status().state == NetState::connected)
+            return 0;
         break;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -375,6 +397,66 @@ void draw_connecting() {
     if (ImGui::Button(T("Cancel", "Cancelar"), ImVec2(-1, 40))) net_disconnect();
 }
 
+// Ir junto a otro jugador o suicidarse (con confirmación): lo hace el mod del host en el juego. Un host con una
+// versión anterior ignora el pedido.
+void actions_control(const NetStatus& status) {
+    bool can = g_has_video && !status.watching && !status.video_stopped;
+    ImGui::BeginDisabled(!can);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(T("Go to", "Ir junto a"));
+    // Solo si el host deja que los amigos se teletransporten (casilla de su panel; apagada de fábrica).
+    bool hovered = false;
+    ImGui::BeginDisabled(!status.can_teleport);
+    for (int target = 1; target <= 4; ++target) {
+        if (target == g_settings.player) continue;
+        ImGui::SameLine();
+        char label[16];
+        snprintf(label, sizeof(label), "P%d##go", target);
+        if (ImGui::Button(label, ImVec2(60, 0))) {
+            net_player_action(proto::Action::teleport, target);
+            toast(T("Going to the other player...", "Yendo junto al otro jugador..."));
+            g_show_menu = false;
+        }
+        hovered |= ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+    }
+    ImGui::EndDisabled();
+    if (hovered && can && !status.can_teleport)
+        ImGui::SetTooltip("%s", T("Only the host can teleport. They can allow it in their panel.",
+                                  "Solo el host puede teletransportar. Puede permitirlo en su panel."));
+    ImGui::SameLine();
+    // Si quedó "fuera del mapa" (los demás no lo ven y no recibe daño): lo vuelve a meter.
+    if (ImGui::Button(T("Reappear", "Reaparecer"))) {
+        net_player_action(proto::Action::reappear);
+        toast(T("Putting you back on the map...", "Volviendo a meterte en el mapa..."));
+        g_show_menu = false;
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, k_kick);
+    bool ask = ImGui::Button(T("Suicide", "Suicidarse"));
+    ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !can)
+        ImGui::SetTooltip("%s", T("Only while you play in the mission.", "Solo mientras juegas en la misión."));
+    // La confirmación se abre solo con el clic. No se recuerda el pedido en una variable: si el menú se cerraba con
+    // F2 quedaba puesta, y la confirmación volvía a salir sola al abrirlo otra vez. (ImGui cierra la que estaba
+    // abierta cuando el menú deja de dibujarse.)
+    if (ask) ImGui::OpenPopup("##suicide");
+    if (ImGui::BeginPopup("##suicide")) {
+        ImGui::TextUnformatted(T("Your character dies and comes back like after any death.",
+                                 "Tu personaje muere y reaparece como después de cualquier muerte."));
+        ImGui::BeginDisabled(!can);  // dejó de jugar en la misión con la confirmación ya abierta
+        if (ImGui::Button(T("Suicide", "Suicidarse"), ImVec2(140, 0))) {
+            net_player_action(proto::Action::suicide);
+            g_show_menu = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(T("Cancel", "Cancelar"), ImVec2(140, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 // Panel de partida (F2, o mientras no llega el video).
 void draw_ingame_panel(const NetStatus& status) {
     ImGui::TextColored(k_green, T("CONNECTED  ·  PLAYER %d", "CONECTADO  ·  JUGADOR %d"), g_settings.player);
@@ -388,7 +470,24 @@ void draw_ingame_panel(const NetStatus& status) {
         else
             ImGui::TextColored(k_orange, "%s", T("Waiting for video... The host must have MCC open with Co Op Evolved.",
                                                  "Esperando el video... El host tiene que tener MCC abierto con Co Op Evolved."));
+        // El sonido llega (MCC está abierto) pero el video no. El video sale del juego por otro puerto del host: o el
+        // juego del host no lo produce (su panel dice 0 fps), o lo frena el firewall de este PC.
+        if (status.video_blocked) {
+            ImGui::PushTextWrapPos(0.0f);  // texto largo: que se corte en el borde de la ventana
+            ImGui::TextColored(k_orange, "%s",
+                               T("Sound from the host is arriving but video is not. Ask the host to look at your card "
+                                 "in their panel: if it says \"no video yet\" or \"video 0 fps\", the problem is on the "
+                                 "host's PC. If it shows more than 0 fps, the firewall on this PC is probably blocking "
+                                 "the video: allow CoOpEvolved.exe (private and public networks).",
+                                 "Llega el sonido del host pero no el video. Pídele al host que mire tu tarjeta en su "
+                                 "panel: si dice \"sin video todavía\" o \"video 0 fps\", el problema está en el PC del "
+                                 "host. Si muestra más de 0 fps, seguramente lo bloquea el firewall de este PC: "
+                                 "permite CoOpEvolved.exe (redes privadas y públicas)."));
+            ImGui::PopTextWrapPos();
+        }
     }
+    ImGui::Separator();
+    actions_control(status);
     ImGui::Separator();
     armor_color_control();
     skin_control(status);
@@ -405,6 +504,7 @@ void draw_ingame_panel(const NetStatus& status) {
         sensitivity_slider();
         direct_aim_control(status);
         if (ImGui::CollapsingHeader(T("Keyboard controls", "Controles del teclado"))) {
+            ImGui::PushTextWrapPos(0.0f);  // en el menú F2 (560 de ancho) dos líneas se cortaban
             ImGui::TextDisabled("%s", T(
                 "WASD move · Mouse aim · Left click shoot · Right click grenade\n"
                 "Space jump · E action (vehicles, pick up) · R reload · F/V melee · Q or wheel switch weapon\n"
@@ -414,6 +514,7 @@ void draw_ingame_panel(const NetStatus& status) {
                 "Espacio saltar · E acción (vehículos, recoger) · R recargar · F/V golpe · Q o rueda cambiar arma\n"
                 "G cambiar granada · Ctrl/C agacharse · Z o clic central zoom\n"
                 "1 o flecha arriba linterna · 2-4 o las otras flechas cruceta · Tab marcador · solo el host puede pausar"));
+            ImGui::PopTextWrapPos();
         }
     }
     ImGui::TextDisabled("%s", T("F1 stats · F2 this menu · F3 mute · F11 full screen",
@@ -459,7 +560,7 @@ void decode_pending_frames() {
             if (!g_has_video) {
                 log_write("Primer fotograma de video: %ux%u", g_decoder->width(), g_decoder->height());
                 g_has_video = true;
-                set_fullscreen(true);
+                g_fullscreen_pending = true;  // lo hace el bucle principal (ver ahí)
                 g_show_menu = false;
                 toast(T("F2 menu · F1 stats · F3 mute · F11 full screen", "F2 menú · F1 estadísticas · F3 silenciar · F11 pantalla completa"));
             }
@@ -494,6 +595,7 @@ int client_main(HINSTANCE instance) {
                              nullptr, nullptr, instance, nullptr);
     if (!create_device(g_window)) {
         MessageBoxW(nullptr, T(L"Could not start Direct3D 11.", L"No se pudo iniciar Direct3D 11."), L"Halo: Co Op Evolved", MB_ICONERROR);
+        audio_stop();  // su hilo ya está corriendo: salir sin esperarlo termina el programa de forma anormal
         return 1;
     }
     g_renderer.init(g_device);
@@ -538,6 +640,16 @@ int client_main(HINSTANCE instance) {
             log_write("Estado: %s%s%s", k_names[int(status.state)], status.message.empty() ? "" : " - ",
                       status.message.c_str());
         }
+        // En partida, que Windows no apague la pantalla ni suspenda el PC: jugando con mando no hay teclado ni mouse,
+        // y el mando no le cuenta como actividad. Siempre desde este hilo: el pedido queda a nombre del hilo.
+        if (connected != (previous_state == NetState::connected))
+            SetThreadExecutionState(connected ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+                                              : ES_CONTINUOUS);
+        // Sensibilidad cambiada con + / -: se guarda cuando pasa medio segundo sin más cambios.
+        if (g_sensitivity_changed && GetTickCount64() - g_sensitivity_changed >= 500) {
+            g_sensitivity_changed = 0;
+            settings_save(g_settings);
+        }
         static ULONGLONG last_stats = 0;
         if (connected && GetTickCount64() - last_stats > 5000) {
             last_stats = GetTickCount64();
@@ -555,10 +667,18 @@ int client_main(HINSTANCE instance) {
             g_decoder.reset();
             g_decoder_error.clear();
             g_has_video = false;
+            g_fullscreen_pending = false;
             g_show_menu = false;
         }
         previous_state = status.state;
         if (connected) decode_pending_frames();
+        // Pantalla completa al llegar el video. Con la ventana minimizada no: se guardaría "minimizada" como el
+        // estado al que volver (al terminar la partida la ventana se minimizaría sola) y se le cambiaría el tamaño
+        // estando minimizada. Queda pendiente hasta que el usuario la vuelva a abrir.
+        if (g_fullscreen_pending && !IsIconic(g_window)) {
+            g_fullscreen_pending = false;
+            set_fullscreen(true);
+        }
         // Aviso cuando la mira directa empieza a funcionar (el host encontró las cámaras), también si vuelve después
         // de un cambio de nivel o de recargar la misión.
         static bool aim_was_active = false;
@@ -595,17 +715,24 @@ int client_main(HINSTANCE instance) {
             ImGui::End();
         }
         if (connected && g_show_stats) draw_stats(status);
-        if (connected && g_has_video && status.watching) {
+        if (connected && g_has_video && (status.watching || status.video_stopped)) {
             ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x / 2, 20), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
             ImGui::SetNextWindowBgAlpha(0.75f);
             ImGui::Begin("##watching", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                              ImGuiWindowFlags_NoSavedSettings);
-            ImGui::TextColored(k_orange, "%s",
-                               T("You joined with the mission already started: you are watching. You will play when "
-                                 "the host reloads the mission (F2 > Reload Mission).",
-                                 "Entraste con la misión ya empezada: estás mirando. Jugarás cuando el host recargue "
-                                 "la misión (F2 > Recargar misión)."));
+            // Sin video la imagen queda congelada en el último fotograma: que se sepa por qué. Desde acá no se
+            // distingue si el host cerró MCC o si solo está cargando, así que no se afirma ninguna de las dos.
+            if (status.video_stopped)
+                ImGui::TextColored(k_orange, "%s",
+                                   T("The host's game is not sending video: it may be closed or loading.",
+                                     "El juego del host no está mandando video: puede estar cerrado o cargando."));
+            else
+                ImGui::TextColored(k_orange, "%s",
+                                   T("You joined with the mission already started: you are watching. You will play "
+                                     "when the host reloads the mission (F2 > Reload Mission).",
+                                     "Entraste con la misión ya empezada: estás mirando. Jugarás cuando el host "
+                                     "recargue la misión (F2 > Recargar misión)."));
             ImGui::End();
         }
         if (ImGui::GetTime() < g_toast_until) {
@@ -625,21 +752,39 @@ int client_main(HINSTANCE instance) {
             input_set_captured(true);
 
         ImGui::Render();
-        const float clear[4] = {0.0f, 0.0f, 0.0f, 1};
-        g_context->OMSetRenderTargets(1, &g_target, nullptr);
-        g_context->ClearRenderTargetView(g_target, g_has_video ? clear : k_background);
-        if (g_has_video && g_decoder)
-            g_renderer.draw(g_context, g_decoder->luma(), g_decoder->chroma(), g_decoder->width(),
-                            g_decoder->height(), g_width, g_height);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (g_target) {  // null si no se pudo crear (dispositivo gráfico perdido): no hay dónde dibujar
+            const float clear[4] = {0.0f, 0.0f, 0.0f, 1};
+            g_context->OMSetRenderTargets(1, &g_target, nullptr);
+            g_context->ClearRenderTargetView(g_target, g_has_video ? clear : k_background);
+            if (g_has_video && g_decoder)
+                g_renderer.draw(g_context, g_decoder->luma(), g_decoder->chroma(), g_decoder->width(),
+                                g_decoder->height(), g_width, g_height);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
         // Con video: presentar ya (sin esperar al refresco del monitor). En el menú: sincronizado.
-        if (g_has_video)
-            g_swap_chain->Present(0, g_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-        else
-            g_swap_chain->Present(1, 0);
+        HRESULT presented = g_has_video ? g_swap_chain->Present(0, g_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0)
+                                        : g_swap_chain->Present(1, 0);
+        if (presented == DXGI_ERROR_DEVICE_REMOVED || presented == DXGI_ERROR_DEVICE_RESET) {
+            // El driver gráfico se reinició o se actualizó (o se quitó la GPU): con este dispositivo ya no se puede
+            // dibujar nada más. Se avisa y se cierra por el camino normal, que le avisa al host. No se vuelve a
+            // abrir solo: con un driver que falla siempre sería un bucle.
+            log_write("Direct3D: se perdió el dispositivo gráfico (0x%08lX, motivo 0x%08lX)", presented,
+                      g_device->GetDeviceRemovedReason());
+            input_set_captured(false);
+            net_disconnect();  // antes del aviso: que el personaje no siga jugando a ciegas mientras se lee
+            MessageBoxW(g_window,
+                        T(L"The graphics device stopped working (the graphics driver was restarted or updated).\n"
+                          L"Co Op Evolved has to close: open it again to keep playing.",
+                          L"El dispositivo gráfico dejó de funcionar (el driver gráfico se reinició o se actualizó).\n"
+                          L"Co Op Evolved tiene que cerrarse: ábrelo de nuevo para seguir jugando."),
+                        L"Halo: Co Op Evolved", MB_ICONERROR);
+            running = false;
+        }
         if (IsIconic(g_window)) Sleep(30);
     }
 
+    SetThreadExecutionState(ES_CONTINUOUS);  // por si se cerró estando en partida
+    if (g_sensitivity_changed) settings_save(g_settings);
     input_set_captured(false);
     net_disconnect();
     audio_stop();

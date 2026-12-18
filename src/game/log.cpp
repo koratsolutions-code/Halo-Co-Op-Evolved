@@ -12,7 +12,13 @@ void log_init(HMODULE module) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(module, path, MAX_PATH);
     std::wstring log_path = path;
-    log_path = log_path.substr(0, log_path.find_last_of(L"\\/") + 1) + L"coopevolved-juego.log";
+    std::wstring base = log_path.substr(0, log_path.find_last_of(L"\\/") + 1) + L"coopevolved-juego";
+    log_path = base + L".log";
+    // Se guardan los 3 anteriores (-1 el más nuevo): reiniciar MCC borraba el log de la partida que falló.
+    for (int i = 3; i >= 1; --i) {
+        std::wstring newer = i == 1 ? log_path : base + L"-" + std::to_wstring(i - 1) + L".log";
+        MoveFileExW(newer.c_str(), (base + L"-" + std::to_wstring(i) + L".log").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
     g_file = _wfsopen(log_path.c_str(), L"w", _SH_DENYWR);
 }
 

@@ -20,6 +20,10 @@ namespace {
 std::thread g_thread;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_active{false};
+// Número del último paquete enviado. Sigue de una captura a la siguiente (MCC se cerró y se volvió a abrir, o la
+// captura falló): si volviera a empezar en 1, los amigos ya conectados descartarían todo por viejo y se quedarían
+// sin sonido hasta reconectarse. Solo lo toca el hilo de audio.
+uint32_t g_sequence = 0;
 
 // Recibe el resultado de ActivateAudioInterfaceAsync (que siempre es asíncrono).
 class Activation : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
@@ -127,16 +131,24 @@ void capture(DWORD pid, OpusEncoder* encoder, const AudioSend& send) {
         while (!g_stop) {
             WaitForSingleObject(ready, 100);
             UINT32 frames = 0;
-            while (SUCCEEDED(capture_client->GetNextPacketSize(&frames)) && frames > 0) {
+            HRESULT status;
+            while (SUCCEEDED(status = capture_client->GetNextPacketSize(&frames)) && frames > 0) {
                 BYTE* data = nullptr;
                 DWORD flags = 0;
-                if (FAILED(capture_client->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                status = capture_client->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+                if (FAILED(status)) break;
                 size_t samples = size_t(frames) * proto::k_audio_channels;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
                     pcm.insert(pcm.end(), samples, 0);
                 else
                     pcm.insert(pcm.end(), reinterpret_cast<int16_t*>(data), reinterpret_cast<int16_t*>(data) + samples);
                 capture_client->ReleaseBuffer(frames);
+            }
+            // El dispositivo o el servicio de audio de Windows fallaron (por ejemplo, se reinició): esta captura ya no
+            // entrega nada más. Se sale para que el hilo abra otra; si no, quedaba "Audio activo" y en silencio.
+            if (FAILED(status)) {
+                log_write("Audio: la captura falló (0x%08lX): se vuelve a abrir", status);
+                break;
             }
             // Paquetes de 10 ms.
             const size_t frame_samples = size_t(proto::k_audio_frame) * proto::k_audio_channels;
@@ -146,7 +158,7 @@ void capture(DWORD pid, OpusEncoder* encoder, const AudioSend& send) {
                                        packet + sizeof(header), 1500);
                 offset += frame_samples;
                 if (size <= 0) continue;
-                ++header.sequence;
+                header.sequence = ++g_sequence;
                 memcpy(packet, &header, sizeof(header));
                 send(packet, sizeof(header) + size);
             }

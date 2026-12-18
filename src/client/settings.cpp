@@ -1,6 +1,7 @@
 #include "settings.h"
 
 #include "../common/armor_colors.h"
+#include "../common/ini_utf16.h"
 #include "../common/skins.h"
 
 #include <windows.h>
@@ -26,6 +27,7 @@ static std::string read(const wchar_t* key, const wchar_t* fallback) {
     GetPrivateProfileStringW(L"cliente", key, fallback, value, 256, ini_path().c_str());
     char utf8[512];
     WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    utf8[sizeof(utf8) - 1] = '\0';  // un valor editado a mano que no entra deja el búfer lleno y sin terminar
     return utf8;
 }
 
@@ -56,6 +58,8 @@ Settings settings_load() {
 }
 
 void settings_save(const Settings& s) {
+    // Antes de escribir: en un .ini sin la marca de UTF-16, un nombre con letras de otro alfabeto se guarda como "?".
+    ini_make_utf16(ini_path());
     char sensitivity[32];
     snprintf(sensitivity, sizeof(sensitivity), "%.2f", s.sensitivity);
     write(L"host", s.host);

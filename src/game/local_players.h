@@ -22,7 +22,8 @@ void local_players_block_host(bool block);
 bool local_players_own_input();
 
 // Entrar con la misión empezada: cuántos amigos conectados no están en la misión (0 si no hay misión que se pueda
-// recargar), y la recarga de la misión desde el principio con todos los conectados (la hace el hilo del
-// juego; solo si hay alguien esperando: si la cantidad de jugadores no cambia, MCC deja su pantalla de carga encima).
+// recargar o si Co Op Evolved Host no está abierto), y la recarga de la misión desde el principio con todos los
+// conectados (la hace el hilo del juego; solo si hay alguien esperando: si la cantidad de jugadores no cambia, MCC
+// deja su pantalla de carga encima).
 int local_players_waiting();
 void local_players_reload_mission();

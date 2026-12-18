@@ -160,6 +160,8 @@ bool game_remove_mod(const std::wstring& binaries_dir, std::wstring& error) {
     // Sus archivos al lado: la configuración y el log (que tiene nombres de jugadores).
     DeleteFileW((binaries_dir + L"\\coopevolved-juego.ini").c_str());
     DeleteFileW((binaries_dir + L"\\coopevolved-juego.log").c_str());
+    for (const wchar_t* old : {L"-1", L"-2", L"-3"})  // los de las partidas anteriores (game/log.cpp)
+        DeleteFileW((binaries_dir + L"\\coopevolved-juego" + old + L".log").c_str());
     log_write("Mod quitado de la carpeta del juego");
     return true;
 }

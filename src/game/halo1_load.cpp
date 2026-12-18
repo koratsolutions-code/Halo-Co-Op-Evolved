@@ -24,7 +24,10 @@ bool is_halo1(LPCWSTR name) {
 
 HMODULE WINAPI hooked_load(LPCWSTR name, HANDLE file, DWORD flags) {
     HMODULE module = g_original_load(name, file, flags);
-    if (module && is_halo1(name)) {
+    // Cargado solo como datos o como imagen (para leer su versión, por ejemplo), el handle trae marcas en sus dos bits
+    // bajos: no es el juego en marcha ni una dirección, y avisar haría que los módulos den por perdidos sus desvíos.
+    bool as_data = (reinterpret_cast<uintptr_t>(module) & 3) != 0;
+    if (module && !as_data && is_halo1(name)) {
         std::lock_guard lock(g_mutex);
         for (Halo1LoadedFn fn : g_subscribers) fn(reinterpret_cast<uintptr_t>(module));
     }

@@ -1,7 +1,9 @@
 #include "video.h"
 #include "local_players.h"
 #include "aim.h"
+#include "blit.h"
 #include "cinematic.h"
+#include "coop_follow.h"
 #include "encoder.h"
 #include "log.h"
 #include "skins.h"
@@ -25,6 +27,11 @@ namespace {
 
 constexpr int k_players = 3;  // 2, 3, 4
 
+// Ancho máximo que NVENC acepta para H.264. La parte de un jugador que sea más ancha (con 2 jugadores cada una ocupa
+// todo el ancho de la pantalla) se manda reducida a este ancho. Tiene que ser par. Para probar ese camino sin una
+// pantalla tan ancha se puede bajar un momento.
+constexpr uint32_t k_max_encode_width = 4096;
+
 uint64_t now_us() {
     static LARGE_INTEGER frequency = [] {
         LARGE_INTEGER f;
@@ -40,6 +47,8 @@ uint64_t now_us() {
 std::mutex g_config_mutex;
 proto::VideoConfig g_config;
 uint64_t g_config_time = 0;
+proto::HostRules g_rules;  // con g_config_mutex
+bool g_have_rules = false;
 
 SOCKET g_send_socket = INVALID_SOCKET;
 
@@ -56,25 +65,42 @@ void set_error(proto::VideoError error) {
 
 struct PlayerStream {
     std::unique_ptr<Encoder> encoder;
-    uint32_t frame_id = 0;
     uint32_t seen_keyframe_requests = 0;
     bool force_keyframe = true;
+    // Solo si su parte pasa de k_max_encode_width: la parte tal cual y reducida (hilo de render, como lo de arriba).
+    OwnTexture strip, reduced;
+    std::mutex target_mutex;  // lo que sigue lo lee el hilo del codificador
     sockaddr_in target{};
-    std::mutex target_mutex;  // target lo lee el hilo del codificador
+    uint32_t frame_id = 0;    // 0: todavía ninguno
+    uint32_t generation = 0;  // cambia con cada codificador: lo que termine tarde el anterior no se manda
 };
-PlayerStream g_streams[k_players];
+// A propósito sin destructor (nunca se libera): al cerrarse MCC, parar los hilos de los codificadores y soltar NVENC y
+// D3D desde la salida del proceso podía dejarlo colgado. Windows lo libera todo igual.
+PlayerStream (&g_streams)[k_players] = *new PlayerStream[1][k_players];
+// Reduce la imagen de las partes más anchas que k_max_encode_width. Por lo mismo, tampoco se destruye al salir.
+Blitter& g_reducer = *new Blitter;
 
-void send_frame(int index, const uint8_t* data, size_t size, bool keyframe, uint64_t capture_us, uint16_t width,
-                uint16_t height) {
+void send_frame(int index, uint32_t generation, const uint8_t* data, size_t size, bool keyframe, uint64_t capture_us,
+                uint16_t width, uint16_t height) {
     PlayerStream& stream = g_streams[index];
+    size_t fragments = (size + proto::k_video_payload - 1) / proto::k_video_payload;
+    if (!fragments) return;
     sockaddr_in target;
+    uint32_t frame_id;
     {
         std::lock_guard lock(stream.target_mutex);
+        if (generation != stream.generation || !stream.target.sin_port) return;
         target = stream.target;
+        // El cliente descarta los fotogramas con un número menor al último que vio: si MCC se reiniciaba con él
+        // conectado, volver a contar desde 1 lo dejaba sin video. Se empieza por el reloj del sistema (en ms), que
+        // siempre avanza más rápido que los fotogramas.
+        if (!stream.frame_id) stream.frame_id = uint32_t(GetTickCount64());
+        frame_id = ++stream.frame_id;
     }
-    if (!target.sin_port) return;
-    uint32_t frame_id = ++stream.frame_id;
-    uint16_t count = uint16_t((size + proto::k_video_payload - 1) / proto::k_video_payload);
+    // No cabe en la cabecera (ningún fotograma real llega a tanto). Su número ya se gastó a propósito: los fotogramas
+    // siguientes dependen de este, y con el salto en la numeración el cliente nota que le falta y pide uno completo.
+    if (fragments > 0xFFFF) return;
+    uint16_t count = uint16_t(fragments);
     char packet[sizeof(proto::VideoHeader) + proto::k_video_payload];
     for (uint16_t i = 0; i < count; ++i) {
         proto::VideoHeader header;
@@ -101,6 +127,17 @@ void destroy_later(std::unique_ptr<Encoder> encoder) {
     if (encoder) std::thread([e = encoder.release()] { delete e; }).detach();
 }
 
+// Suelta el codificador de un jugador. Cambia la generación en ese momento: mientras se destruye todavía puede terminar
+// un fotograma, y ese ya no se manda (si no, salía si el jugador volvía a estar activo antes de abrir el siguiente).
+void drop_encoder(PlayerStream& stream) {
+    if (!stream.encoder) return;
+    {
+        std::lock_guard lock(stream.target_mutex);
+        ++stream.generation;
+    }
+    destroy_later(std::move(stream.encoder));
+}
+
 uint32_t bitrate_for(uint32_t width, uint32_t height, uint32_t fps) {
     // ~0.18 bits por píxel: 1280x720 a 60 FPS ≈ 10 Mbps.
     double bps = double(width) * height * fps * 0.18;
@@ -109,14 +146,21 @@ uint32_t bitrate_for(uint32_t width, uint32_t height, uint32_t fps) {
 
 void control_thread() {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    // Por aquí llegan también los mandos y la mira de los amigos, cientos de paquetes por segundo: con el búfer por
+    // defecto, una ráfaga (o un momento sin atender el socket) podía dejar fuera la configuración del video.
+    int receive_buffer = 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receive_buffer), sizeof(receive_buffer));
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_port = htons(proto::k_video_control_port);
     inet_pton(AF_INET, "127.0.0.1", &local.sin_addr);
-    if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
-        log_write("No se pudo abrir el puerto local %u (error %d): sin video", proto::k_video_control_port,
-                  WSAGetLastError());
-        return;
+    // Al reiniciar MCC, el anterior puede tardar en soltar el puerto: se insiste (sin este puerto no hay ni video ni
+    // mandos de los amigos).
+    for (bool told = false; bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0; Sleep(1000)) {
+        if (!told)
+            log_write("El puerto local %u está ocupado (error %d): se sigue intentando", proto::k_video_control_port,
+                      WSAGetLastError());
+        told = true;
     }
     DWORD timeout_ms = 250;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
@@ -141,12 +185,28 @@ void control_thread() {
                 g_config_time = now_us();
                 if (!had_launcher) log_write("Co Op Evolved Host conectado");
                 had_launcher = true;
+            } else if (auto* rules = proto::as<proto::HostRules>(buffer, size);
+                       rules && rules->header.type == proto::Type::host_rules) {
+                std::lock_guard lock(g_config_mutex);
+                g_rules = *rules;
+                g_have_rules = true;
             } else if (auto* aim = proto::as<proto::Aim>(buffer, size); aim && aim->header.type == proto::Type::aim) {
                 for (int i = 0; i < k_players; ++i)
                     if (aim->yaw[i] != 0 || aim->pitch[i] != 0) aim_apply(i + 2, aim->yaw[i], aim->pitch[i]);
             } else if (auto* pads = proto::as<proto::Pads>(buffer, size);
                        pads && pads->header.type == proto::Type::pads) {
                 local_players_set_pads(*pads);
+            } else if (auto* action = proto::as<proto::PlayerAction>(buffer, size);
+                       action && action->header.type == proto::Type::player_action) {
+                // Ya filtrado por el launcher (un amigo conectado, sin repeticiones): jugador 2..4.
+                if (action->player >= 2 && action->player <= 4) {
+                    if (action->action == proto::Action::suicide)
+                        coop_follow_suicide(action->player);
+                    else if (action->action == proto::Action::teleport && action->target >= 1 && action->target <= 4)
+                        coop_follow_teleport(action->player, action->target);
+                    else if (action->action == proto::Action::reappear)
+                        coop_follow_reappear(action->player);
+                }
             }
         }
         uint64_t now = now_us();
@@ -182,6 +242,12 @@ void video_start() {
     std::thread(control_thread).detach();
 }
 
+bool video_host_rules(proto::HostRules& out) {
+    std::lock_guard lock(g_config_mutex);
+    out = g_rules;
+    return g_have_rules;
+}
+
 bool video_config(proto::VideoConfig& out) {
     std::lock_guard lock(g_config_mutex);
     out = g_config;
@@ -194,7 +260,9 @@ void video_on_frame(IDXGISwapChain* swap_chain) {
     bool any_active = false;
     for (int i = 0; i < k_players; ++i) {
         if (!fresh || !config.targets[i].active) {
-            destroy_later(std::move(g_streams[i].encoder));
+            drop_encoder(g_streams[i]);
+            g_streams[i].strip.release();
+            g_streams[i].reduced.release();
             std::lock_guard lock(g_streams[i].target_mutex);
             g_streams[i].target = {};
         } else {
@@ -248,6 +316,13 @@ void video_on_frame(IDXGISwapChain* swap_chain) {
     }
 
     if (context4 && desc.SampleDesc.Count == 1) {
+        // Dos vueltas: primero se prepara a todos (abrir un codificador tarda decenas de ms) y después se entregan los
+        // fotogramas, uno tras otro. Así entre la entrega de un fotograma y Present nunca queda la apertura del
+        // codificador de otro jugador: cada codificador espera la copia de su fotograma solo 200 ms.
+        struct Capture {
+            ID3D11Texture2D* source = nullptr;  // nullptr: esta vez no hay fotograma para este jugador
+            D3D11_BOX box{};
+        } captures[k_players];
         for (int i = 0; i < k_players; ++i) {
             if (!config.targets[i].active) continue;
             PlayerStream& stream = g_streams[i];
@@ -262,23 +337,43 @@ void video_on_frame(IDXGISwapChain* swap_chain) {
                 stream.target.sin_addr.s_addr = config.targets[i].ip;
                 stream.target.sin_port = config.targets[i].port;
             }
-            Encoder::Settings wanted{view.width, view.height, desc.Format, fps,
-                                     bitrate_for(view.width, view.height, fps)};
+            // Lo que se codifica: la parte tal cual o, si es demasiado ancha, reducida con la misma proporción.
+            uint32_t width = view.width, height = view.height;
+            const bool reduce = width > k_max_encode_width;
+            if (reduce) {
+                height = uint32_t(uint64_t(view.height) * k_max_encode_width / view.width) & ~1u;
+                width = k_max_encode_width;
+                if (!height) continue;
+            }
+            Encoder::Settings wanted{width, height, desc.Format, fps, bitrate_for(width, height, fps)};
             if (stream.encoder) {
+                // También si el juego creó otro dispositivo: las texturas del codificador son del anterior, y copiar
+                // de un dispositivo a otro no da imagen.
                 const auto& current = stream.encoder->settings();
-                if (current.width != wanted.width || current.height != wanted.height ||
-                    current.format != wanted.format || current.fps != wanted.fps)
-                    destroy_later(std::move(stream.encoder));
+                if (stream.encoder->game_device() != device || current.width != wanted.width ||
+                    current.height != wanted.height || current.format != wanted.format || current.fps != wanted.fps)
+                    drop_encoder(stream);
             }
             if (!stream.encoder) {
                 static uint64_t last_failure[k_players] = {};
                 if (now - last_failure[i] < 5000000) continue;  // no reintentar en cada fotograma
                 auto encoder = std::make_unique<Encoder>();
-                auto output = [i, w = uint16_t(view.width), h = uint16_t(view.height)](
+                uint32_t generation;
+                {
+                    std::lock_guard lock(stream.target_mutex);
+                    generation = ++stream.generation;
+                }
+                auto output = [i, generation, w = uint16_t(width), h = uint16_t(height)](
                                   const uint8_t* data, size_t size, bool keyframe, uint64_t capture_us) {
-                    send_frame(i, data, size, keyframe, capture_us, w, h);
+                    send_frame(i, generation, data, size, keyframe, capture_us, w, h);
                 };
-                if (!encoder->open(device, wanted, output)) {
+                // Se abre dentro de Present y el juego se frena ese rato para todos: queda anotado cuánto.
+                const uint64_t open_start = now_us();
+                const bool opened = encoder->open(device, wanted, output);
+                log_write("Video: abrir el codificador de J%d tardó %llu ms%s", i + 2,
+                          static_cast<unsigned long long>((now_us() - open_start + 500) / 1000),
+                          opened ? "" : " y falló");
+                if (!opened) {
                     last_failure[i] = now;
                     g_encoder_ok = false;
                     set_error(proto::VideoError::nvenc_failed);
@@ -289,13 +384,44 @@ void video_on_frame(IDXGISwapChain* swap_chain) {
                 set_error(proto::VideoError::none);
                 stream.encoder = std::move(encoder);
                 stream.force_keyframe = true;
+                if (reduce)
+                    log_write("Video: la parte de J%d mide %ux%u y el codificador admite hasta %u de ancho: se manda "
+                              "reducida a %ux%u",
+                              i + 2, view.width, view.height, k_max_encode_width, width, height);
             }
+            Capture capture{whole ? whole_screen : back_buffer,
+                            {view.x, view.y, 0, view.x + view.width, view.y + view.height, 1}};
+            if (reduce) {
+                // El Blitter solo dibuja texturas enteras: la parte del jugador se copia a una textura propia y esa
+                // se dibuja reducida en otra, que es la que se entrega al codificador.
+                bool drawn = stream.strip.ensure(device, view.width, view.height, desc.Format, false) &&
+                             stream.reduced.ensure(device, width, height, desc.Format, true);
+                if (drawn) {
+                    context->CopySubresourceRegion(stream.strip.texture, 0, 0, 0, 0, capture.source, 0, &capture.box);
+                    drawn = g_reducer.draw(device, context, stream.strip.view, stream.reduced.target, width, height);
+                }
+                if (!drawn) {
+                    static bool logged = false;
+                    if (!logged)
+                        log_write("Video: no se pudo reducir la imagen de J%d (formato %d)", i + 2, int(desc.Format));
+                    logged = true;
+                    continue;
+                }
+                capture = {stream.reduced.texture, {0, 0, 0, width, height, 1}};
+            } else {
+                stream.strip.release();
+                stream.reduced.release();
+            }
+            captures[i] = capture;
+        }
+        for (int i = 0; i < k_players; ++i) {
+            if (!captures[i].source) continue;
+            PlayerStream& stream = g_streams[i];
             if (config.targets[i].keyframe_requests != stream.seen_keyframe_requests) {
                 stream.seen_keyframe_requests = config.targets[i].keyframe_requests;
                 stream.force_keyframe = true;
             }
-            D3D11_BOX box{view.x, view.y, 0, view.x + view.width, view.y + view.height, 1};
-            if (stream.encoder->submit(context4, whole ? whole_screen : back_buffer, box, stream.force_keyframe, now))
+            if (stream.encoder->submit(context4, captures[i].source, captures[i].box, stream.force_keyframe, now))
                 stream.force_keyframe = false;
         }
     } else if (!context4) {

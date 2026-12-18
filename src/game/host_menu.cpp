@@ -2,10 +2,12 @@
 #include <ws2tcpip.h>
 
 #include "host_menu.h"
+#include "coop_follow.h"
 #include "local_players.h"
 #include "log.h"
 #include "p1_view.h"
 #include "skins.h"
+#include "split_layout.h"
 #include "video.h"
 
 #include "../common/lang.h"
@@ -29,13 +31,25 @@ namespace {
 ImGuiContext* g_imgui = nullptr;
 ID3D11Device* g_device = nullptr;
 ImGuiStyle g_base_style;  // el estilo a 1080p; se escala a la resolución del juego en cada cuadro
+ULONGLONG g_imgui_retry = 0;  // el dibujo no se pudo armar: no se intenta otra vez antes de este momento
 
 bool g_open = false;
-bool g_f2_down = false, g_b_down = false, g_back_used = false;
+bool g_f2_down = false, g_esc_down = false, g_b_down = false, g_back_used = false;
 ULONGLONG g_back_since = 0;
 bool g_popup_open = false;  // una lista o el selector de color abierto (B cierra eso, no el menú)
 bool g_just_opened = false;  // el primer cuadro después de abrir: el menú toma el foco
 LARGE_INTEGER g_last_frame{};
+
+// Confirmaciones que se están preguntando. Están aquí y no dentro de las funciones que las dibujan porque set_open()
+// las olvida cada vez que el menú se abre o se cierra: si no, una que quedó abierta al cerrarlo volvía sola al
+// abrirlo otra vez (la de expulsar con el nombre de antes, y HostKick solo lleva el número del jugador).
+int g_kick = 0;  // jugador a expulsar (2..4)
+char g_kick_name[proto::k_nickname_size + 1] = {};
+bool g_reload = false, g_suicide = false;
+
+// Ancho de la columna de etiquetas de "Tú" a 1080p. "Color de armadura" mide 150 px y empieza después del margen de la
+// ventana (18 px): con una columna de 150 terminaba debajo de su propia lista.
+constexpr float k_label_width = 180;
 
 // El mando físico del host. XINPUT1_3 está desviado (sus slots son los de los amigos): se lee con xinput1_4.
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
@@ -49,12 +63,12 @@ struct Values {
     uint32_t armor = 0;
     int skin = 0;
     bool p1_subtitles = true, name_tags = true, full_cinematics = true, hide_subtitles = false,
-         copy_subtitles = true;
+         copy_subtitles = true, friends_teleport = false;
 };
 Values g_shown, g_last_config;
 bool g_have_config = false;
 
-Values from_config(const proto::VideoConfig& config) {
+Values from_config(const proto::VideoConfig& config, const proto::HostRules& rules) {
     Values v;
     v.armor = armor_sanitize(config.armor_colors[0]);
     v.skin = config.skins[0] < k_skin_count ? config.skins[0] : 0;
@@ -63,6 +77,7 @@ Values from_config(const proto::VideoConfig& config) {
     v.full_cinematics = config.full_cinematics != 0;
     v.hide_subtitles = config.hide_subtitles != 0;
     v.copy_subtitles = config.copy_subtitles != 0;
+    v.friends_teleport = rules.friends_teleport != 0;
     return v;
 }
 
@@ -80,6 +95,7 @@ void adopt(const Values& incoming) {
         take(&Values::full_cinematics);
         take(&Values::hide_subtitles);
         take(&Values::copy_subtitles);
+        take(&Values::friends_teleport);
     }
     g_last_config = incoming;
     g_have_config = true;
@@ -109,6 +125,9 @@ void send_values() {
     menu.hide_subtitles = g_shown.hide_subtitles ? 1 : 0;
     menu.copy_subtitles = g_shown.copy_subtitles ? 1 : 0;
     send_to_launcher(menu);
+    proto::HostRules rules;
+    rules.friends_teleport = g_shown.friends_teleport ? 1 : 0;
+    send_to_launcher(rules);
 }
 
 bool game_in_foreground() {
@@ -135,16 +154,25 @@ void set_open(bool open) {
     g_open = open;
     g_just_opened = open;
     g_popup_open = false;
+    g_kick = 0;  // ninguna confirmación sobrevive a abrir o cerrar el menú
+    g_reload = g_suicide = false;
     local_players_block_host(open);
     log_write("Menú F2 del host: %s", open ? "abierto" : "cerrado");
 }
 
-// F2 / View 1 s abren y cierran; B cierra (si no hay una lista abierta). Solo con el juego en primer plano.
+// F2 / View 1 s abren y cierran; Esc cierra; B cierra (si no hay una lista abierta). Solo con el juego en primer
+// plano.
 void poll_toggle(bool pad_ok, const XINPUT_STATE& pad) {
     bool foreground = game_in_foreground();
     bool f2 = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
     if (f2 && !g_f2_down && foreground) set_open(!g_open);
     g_f2_down = f2;
+
+    // Esc solo cierra (al pulsarla, no mientras sigue apretada): el jugador 1 recupera sus controles y, si MCC abre
+    // su pausa con esa misma tecla, ya no queda debajo del menú recibiendo los mismos clics.
+    bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    if (esc && !g_esc_down && g_open && foreground) set_open(false);
+    g_esc_down = esc;
 
     bool back = pad_ok && (pad.Gamepad.wButtons & XINPUT_GAMEPAD_BACK);
     ULONGLONG now = GetTickCount64();
@@ -171,6 +199,8 @@ bool ensure_imgui(ID3D11Device* device, ID3D11DeviceContext* context) {
         ImGui::DestroyContext(g_imgui);
         g_imgui = nullptr;
     }
+    // Falló hace poco: no se arma todo otra vez en cada cuadro (cada intento lee la fuente y compila los shaders).
+    if (GetTickCount64() < g_imgui_retry) return false;
     g_imgui = ImGui::CreateContext();
     ImGui::SetCurrentContext(g_imgui);
     ImGuiIO& io = ImGui::GetIO();
@@ -182,8 +212,19 @@ bool ensure_imgui(ID3D11Device* device, ID3D11DeviceContext* context) {
     g_base_style = ImGui::GetStyle();
     ui_load_font(24);
     g_device = device;
-    bool ok = ImGui_ImplDX11_Init(device, context);
+    // La fuente, los shaders y la textura de la fuente se arman ya. ImGui los deja para el primer cuadro, y ahí un
+    // fallo no se ve: ImGui::NewFrame() seguía con la fuente sin armar y leía un puntero nulo.
+    bool ok = ImGui_ImplDX11_Init(device, context) && io.Fonts->Build() && ImGui_ImplDX11_CreateDeviceObjects();
     log_write("Menú F2 del host: dibujo %s", ok ? "listo" : "FALLÓ");
+    if (!ok) {
+        // Nada a medias: con g_imgui y g_device puestos, el cuadro siguiente daba true y el menú usaba un ImGui sin
+        // su parte de DirectX.
+        if (io.BackendRendererUserData) ImGui_ImplDX11_Shutdown();
+        ImGui::DestroyContext(g_imgui);
+        g_imgui = nullptr;
+        g_device = nullptr;
+        g_imgui_retry = GetTickCount64() + 5000;
+    }
     return ok;
 }
 
@@ -201,7 +242,8 @@ void feed_input(IDXGISwapChain* swap_chain, const D3D11_TEXTURE2D_DESC& desc, bo
     }
     io.AddMouseButtonEvent(0, foreground && (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
 
-    // Esc no: abre la pausa de MCC. Retroceso hace de "volver" (cierra una lista abierta).
+    // Esc no se le pasa a ImGui: cierra el menú entero (poll_toggle) y además puede abrir la pausa de MCC. Retroceso
+    // hace de "volver" (cierra una lista abierta).
     static const struct {
         int vk;
         ImGuiKey key;
@@ -235,12 +277,83 @@ void section(const char* text) {
     ImGui::Separator();
 }
 
+// Lo que mide un botón con ese texto: el texto más el relleno del marco, como los botones a los que ImGui no se les da
+// tamaño. Los anchos fijos en píxeles cortaban el texto en español ("Reaparecer" en un botón de 80).
+float button_width(const char* label) {
+    return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2;
+}
+
+// Suicidarse (con confirmación) o ir junto a otro jugador de la misión. Se hace en el próximo cuadro del juego
+// (coop_follow.cpp) y el menú se cierra para que se vea.
+void draw_actions(float scale) {
+    float label_w = k_label_width * scale;
+    const char* reappear_label = T("Reappear", "Reaparecer");
+    const char* suicide_label = T("Suicide", "Suicidarse");
+    // Tres columnas iguales, del ancho que pida el texto más largo: P2, P3 y P4 arriba; abajo "Reaparecer" ocupa una
+    // y "Suicidarse" las otras dos.
+    float spacing = ImGui::GetStyle().ItemSpacing.x;
+    float column_w = std::max({button_width("P2"), button_width("P3"), button_width("P4"),
+                               button_width(reappear_label), (button_width(suicide_label) - spacing) / 2});
+    int players = split_player_count();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(T("Go to", "Ir junto a"));
+    ImGui::SameLine(label_w);
+    for (int target = 2; target <= 4; ++target) {
+        if (target > 2) ImGui::SameLine();
+        ImGui::BeginDisabled(target > players);
+        char label[16];
+        snprintf(label, sizeof(label), "P%d##go", target);
+        if (ImGui::Button(label, ImVec2(column_w, 0))) {
+            coop_follow_teleport(1, target);
+            log_write("Menú F2 del host: J1 va junto a J%d", target);
+            set_open(false);
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::SetCursorPosX(label_w);  // debajo de los botones de "Ir junto a"
+    // Volver a meterse en el mapa (si quedó "fuera del mapa": los demás no lo ven y no recibe daño).
+    if (ImGui::Button(reappear_label, ImVec2(column_w, 0))) {
+        coop_follow_reappear(1);
+        log_write("Menú F2 del host: J1 vuelve a entrar en el mapa");
+        set_open(false);
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, k_kick);
+    // La pregunta se abre solo al tocar el botón. Abrirla en cada cuadro la volvía a abrir después de cerrarla con B o
+    // haciendo clic afuera, con el cursor otra vez en "Suicidarse" (igual en expulsar y recargar).
+    if (ImGui::Button(suicide_label, ImVec2(column_w * 2 + spacing, 0))) {
+        g_suicide = true;
+        ImGui::OpenPopup("##suicide");
+    }
+    ImGui::PopStyleColor();
+    // Solo si se sigue preguntando: un cuadro que hubiera quedado abierto en ImGui no se dibuja (igual abajo).
+    if (g_suicide && ImGui::BeginPopup("##suicide")) {
+        ImGui::TextUnformatted(T("Your character dies and comes back like after any death.",
+                                 "Tu personaje muere y reaparece como después de cualquier muerte."));
+        if (ImGui::Button(T("Suicide", "Suicidarse"), ImVec2(140 * scale, 0))) {
+            coop_follow_suicide(1);
+            log_write("Menú F2 del host: J1 se suicida");
+            g_suicide = false;
+            ImGui::CloseCurrentPopup();
+            set_open(false);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(T("Cancel", "Cancelar"), ImVec2(140 * scale, 0))) {
+            g_suicide = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    } else {
+        g_suicide = false;
+    }
+}
+
 // true si algo cambió (hay que avisar al launcher).
 bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) {
     bool changed = false;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Size.x / 2, viewport->Size.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(620 * scale, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(780 * scale, 0), ImGuiCond_Always);
     if (g_just_opened) ImGui::SetNextWindowFocus();
     g_just_opened = false;
     ImGui::Begin("##host_menu", nullptr,
@@ -251,11 +364,11 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     ImGui::SameLine();
     ImGui::TextColored(k_muted, "%s", T("·  Player 1", "·  Jugador 1"));
     ImGui::TextColored(k_muted, "%s",
-                       T("F2 or B: close  ·  arrows / D-pad and Enter / A to move",
-                         "F2 o B: cerrar  ·  flechas / cruceta y Enter / A para moverte"));
+                       T("F2, Esc or B: close  ·  arrows / D-pad and Enter / A to move",
+                         "F2, Esc o B: cerrar  ·  flechas / cruceta y Enter / A para moverte"));
 
     section(T("You", "Tú"));
-    float label_w = 150 * scale;
+    float label_w = k_label_width * scale;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(T("Armor color", "Color de armadura"));
     ImGui::SameLine(label_w);
@@ -264,6 +377,7 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     ImGui::TextUnformatted(T("Skin", "Skin"));
     ImGui::SameLine(label_w);
     if (ui_skin_combo("##skin", &g_shown.skin, -1, skins_available())) changed = true;
+    draw_actions(scale);
 
     section(T("Screen", "Pantalla"));
     bool full = p1_view_enabled();
@@ -286,23 +400,67 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     ImGui::EndDisabled();
 
     section(T("Players", "Jugadores"));
-    static int s_kick = 0;  // jugador a expulsar (2..4) mientras se pregunta
-    static char s_kick_name[proto::k_nickname_size + 1] = {};
+    changed |= ImGui::Checkbox(T("Friends can teleport", "Los amigos pueden teletransportarse"),
+                               &g_shown.friends_teleport);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("On: your friends can use \"Go to\" in their F2 menu. You always can.",
+                                  "Activado: tus amigos pueden usar \"Ir junto a\" en su menú F2. Tú siempre puedes."));
+    bool ask_kick = false;
     for (int i = 0; i < 3; ++i) {
         bool connected = have_config && config.targets[i].active;
         char name[proto::k_nickname_size + 1] = {};
         memcpy(name, config.names[i + 1], proto::k_nickname_size);
+        // El amigo se fue (o entró otro en su lugar) con la pregunta de expulsarlo abierta: ya no vale. HostKick solo
+        // lleva el número del jugador, así que confirmarla expulsaría a quien esté ahora en ese lugar.
+        if (g_kick == i + 2 && (!connected || strcmp(name, g_kick_name) != 0)) g_kick = 0;
         ImGui::AlignTextToFramePadding();
         ImGui::Text("P%d", i + 2);
         ImGui::SameLine(60 * scale);
         if (connected) {
+            // Botones a la derecha, cada uno del ancho de su texto: Reaparecer, Teletransportar, Matar, Expulsar.
+            const char* reappear_label = T("Reappear", "Reaparecer");
+            const char* teleport_label = T("Teleport", "Teletransportar");
+            const char* kill_label = T("Kill", "Matar");
+            const char* kick_label = T("Kick", "Expulsar");
+            const ImGuiStyle& style = ImGui::GetStyle();
+            float buttons = button_width(reappear_label) + button_width(teleport_label) + button_width(kill_label) +
+                            button_width(kick_label) + style.ItemSpacing.x * 3;
+            float buttons_x = ImGui::GetContentRegionMax().x - buttons;
+            // El nombre llega hasta donde empiezan los botones: uno muy largo se corta ahí en vez de quedar debajo.
+            ImVec2 name_at = ImGui::GetCursorScreenPos();
+            ImGui::PushClipRect(name_at,
+                                ImVec2(ImGui::GetWindowPos().x + buttons_x - style.ItemSpacing.x,
+                                       name_at.y + ImGui::GetFrameHeight()),
+                                true);
             ImGui::TextColored(k_green, "%s", name[0] ? name : T("connected", "conectado"));
-            ImGui::SameLine(ImGui::GetContentRegionMax().x - 130 * scale);
+            ImGui::PopClipRect();
+            ImGui::SameLine(buttons_x);
             ImGui::PushID(i);
+            ImGui::BeginDisabled(i + 2 > split_player_count());
+            // Volver a meterlo en el mapa (si quedó invisible para los demás y sin recibir daño).
+            if (ImGui::Button(reappear_label)) {
+                coop_follow_reappear(i + 2);
+                log_write("Menú F2 del host: J%d vuelve a entrar en el mapa", i + 2);
+            }
+            ImGui::SameLine();
+            // Llevarlo junto al jugador 1 (por ejemplo, si quedó atascado o fuera del mapa).
+            if (ImGui::Button(teleport_label)) {
+                coop_follow_teleport(i + 2, 1);
+                log_write("Menú F2 del host: llevar a J%d junto a J1", i + 2);
+            }
+            ImGui::SameLine();
+            // Matar a su personaje: reaparece como después de cualquier muerte.
+            if (ImGui::Button(kill_label)) {
+                coop_follow_suicide(i + 2);
+                log_write("Menú F2 del host: matar a J%d", i + 2);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Button, k_kick);
-            if (ImGui::Button(T("Kick", "Expulsar"), ImVec2(130 * scale, 0))) {
-                s_kick = i + 2;
-                memcpy(s_kick_name, name, sizeof(s_kick_name));
+            if (ImGui::Button(kick_label)) {
+                g_kick = i + 2;
+                memcpy(g_kick_name, name, sizeof(g_kick_name));
+                ask_kick = true;
             }
             ImGui::PopStyleColor();
             ImGui::PopID();
@@ -310,29 +468,28 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
             ImGui::TextColored(k_muted, "%s", T("not connected", "sin conectar"));
         }
     }
-    if (s_kick && !ImGui::IsPopupOpen("##kick")) ImGui::OpenPopup("##kick");
-    if (ImGui::BeginPopup("##kick")) {
+    if (ask_kick) ImGui::OpenPopup("##kick");  // afuera del PushID de cada amigo: el cuadro se busca con este nombre
+    if (g_kick && ImGui::BeginPopup("##kick")) {
         ImGui::Text(T("Kick P%d (%s)? They can connect again.", "¿Expulsar a P%d (%s)? Puede volver a conectarse."),
-                    s_kick, s_kick_name[0] ? s_kick_name : "?");
+                    g_kick, g_kick_name[0] ? g_kick_name : "?");
         if (ImGui::Button(T("Kick", "Expulsar"), ImVec2(140 * scale, 0))) {
             proto::HostKick kick;
-            kick.player = uint8_t(s_kick);
+            kick.player = uint8_t(g_kick);
             send_to_launcher(kick);
-            log_write("Menú F2 del host: expulsar a J%d", s_kick);
-            s_kick = 0;
+            log_write("Menú F2 del host: expulsar a J%d", g_kick);
+            g_kick = 0;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         if (ImGui::Button(T("Cancel", "Cancelar"), ImVec2(140 * scale, 0))) {
-            s_kick = 0;
+            g_kick = 0;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     } else {
-        s_kick = 0;  // se cerró con B o haciendo clic afuera
+        g_kick = 0;  // se cerró con B o haciendo clic afuera
     }
     // Recargar la misión: así entran los amigos que se conectaron con la misión empezada.
-    static bool s_reload = false;
     ImGui::Spacing();
     if (int waiting = local_players_waiting())
         ImGui::TextColored(k_orange, T("%d friend(s) waiting to join the mission.", "%d amigo(s) esperando entrar a la misión."),
@@ -340,7 +497,10 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     // Solo con alguien esperando: si la cantidad de jugadores no cambia, MCC deja su pantalla de carga encima.
     bool can_reload = local_players_waiting() > 0;
     ImGui::BeginDisabled(!can_reload);
-    if (ImGui::Button(T("Reload Mission", "Recargar misión"), ImVec2(-1, 0))) s_reload = true;
+    if (ImGui::Button(T("Reload Mission", "Recargar misión"), ImVec2(-1, 0))) {
+        g_reload = true;
+        ImGui::OpenPopup("##reload");
+    }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", can_reload ? T("Starts the mission again with everyone connected.",
@@ -349,9 +509,8 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
                                                "To restart without new friends, use Restart in MCC's pause menu.",
                                                "Disponible en una misión cuando un amigo espera entrar.\n"
                                                "Para reiniciar sin amigos nuevos, usa Reiniciar en la pausa de MCC."));
-    if (!can_reload) s_reload = false;
-    if (s_reload && !ImGui::IsPopupOpen("##reload")) ImGui::OpenPopup("##reload");
-    if (ImGui::BeginPopup("##reload")) {
+    if (!can_reload) g_reload = false;
+    if (g_reload && ImGui::BeginPopup("##reload")) {
         ImGui::TextUnformatted(T("The mission starts again from the beginning with everyone connected.",
                                  "La misión empieza otra vez desde el principio con todos los conectados."));
         ImGui::TextColored(k_muted, "%s",
@@ -360,18 +519,18 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
         if (ImGui::Button(T("Reload", "Recargar"), ImVec2(140 * scale, 0))) {
             local_players_reload_mission();
             log_write("Menú F2 del host: recargar la misión");
-            s_reload = false;
+            g_reload = false;
             ImGui::CloseCurrentPopup();
             set_open(false);
         }
         ImGui::SameLine();
         if (ImGui::Button(T("Cancel", "Cancelar"), ImVec2(140 * scale, 0))) {
-            s_reload = false;
+            g_reload = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     } else {
-        s_reload = false;
+        g_reload = false;
     }
     if (!have_config)
         ImGui::TextColored(k_orange, "%s",
@@ -409,8 +568,15 @@ void host_menu_draw(IDXGISwapChain* swap_chain) {
     proto::VideoConfig config;
     bool have_config = video_config(config);
     if (have_config) {
-        adopt(from_config(config));
+        proto::HostRules rules;
+        video_host_rules(rules);  // si todavía no llegó: apagado, como de fábrica
+        adopt(from_config(config, rules));
         g_lang = config.lang == 1 ? Lang::es : Lang::en;
+    } else {
+        // Co Op Evolved Host no está (cerrado, o callado más de 1,5 s): lo que se toque ahora no se guarda. Cuando
+        // vuelva, el menú toma entero lo que él diga; si no, se quedaba mostrando esos cambios (distinto de lo que
+        // hace el juego) y el próximo cambio los mandaba todos.
+        g_have_config = false;
     }
     int waiting = g_open ? 0 : local_players_waiting();
     if (!g_open && !waiting) return;

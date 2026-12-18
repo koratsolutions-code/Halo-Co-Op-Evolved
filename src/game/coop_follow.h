@@ -1,13 +1,25 @@
 #pragma once
-// J3 y J4 en la campaña de Halo 1: los guiones de las misiones solo conocen a dos jugadores (player0 y player1). Este
-// módulo hace que J3 siga a J1 y J4 siga a J2, sin tocar los mapas:
-// - Al empezar cada misión, J3 aparece al lado de J1 y J4 al lado de J2 (o en el asiento de al lado si van en un
-//   vehículo, como el Pelican del principio de The Silent Cartographer).
-// - Cuando un guion mueve a J1/J2 a un punto de cinemática (object_teleport), J3/J4 van al mismo punto.
-// - Cuando un guion congela o suelta a J1/J2 (unit_suspended), J3/J4 también.
-// - Cuando un guion sube a J1/J2 a un vehículo (unit_enter_vehicle), J3/J4 suben al asiento de al lado.
+// J3 y J4 en la campaña de Halo 1. Los guiones de las misiones solo conocen a (player0) y (player1): los dos primeros
+// de la lista (players). El motor arma esa lista al revés y con J3/J4 adentro (con 4 jugadores, player0 era J4 y
+// player1 era J3). Este módulo, sin tocar los mapas:
+// - Con 3 o más jugadores en un mapa original (2 puntos de inicio) da vuelta esa lista: player0 = J1, player1 = J2.
+// - Copia a J3 lo que un guion le hace a J1, y a J4 lo de J2: object_teleport (van a su lado), object_set_facing,
+//   unit_suspended, unit_enter_vehicle (el asiento de al lado), unit_exit_vehicle y player_add_equipment.
+// - Si el motor crea a J3/J4 lejos de su compañero (en un punto de inicio libre), esperan congelados y van a su lado.
+// - Vigila las bajadas de vehículo que piden los guiones y a quien queda fuera del mapa fuera de una cinemática.
+// - Hace los pedidos del menú F2.
+// En los mapas con 4 puntos de inicio (mods), sus guiones ya manejan a J3/J4: ahí no se mueve a nadie.
 
 #include <cstdint>
 
-void coop_follow_start();      // después de MH_Initialize
-void coop_follow_game_tick();  // en cada cuadro, desde el hilo del juego (local_players.cpp)
+void coop_follow_start();      // después de MH_Initialize: se engancha a cada carga de halo1.dll
+void coop_follow_game_tick();  // antes de cada cuadro de la simulación, desde el hilo del juego (local_players.cpp)
+
+// Menú F2 (host y amigos). Desde cualquier hilo: se hace en el hilo del juego. player y target son 1..4. Un pedido
+// nuevo de un jugador reemplaza al que tenía pendiente; vence a los 30 s de juego (sin contar las cinemáticas). Matar
+// funciona también durante una cinemática; ir junto a otro y reaparecer esperan a que termine. Nada con otra versión de
+// halo1.dll.
+void coop_follow_suicide(int player);               // lo mata aunque esté sentado, congelado o fuera del mapa
+void coop_follow_teleport(int player, int target);  // junto a target (en su vehículo si va sentado y hay lugar)
+// Lo vuelve a meter en el mapa (si quedó "fuera del mapa": invisible para los demás y sin recibir daño).
+void coop_follow_reappear(int player);

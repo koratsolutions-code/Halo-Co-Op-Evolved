@@ -86,7 +86,8 @@ The original missions only have places for 2 players. With 3 or 4 players the mo
 - **Pelicans and other vehicles:** when the mission puts players 1 and 2 in a vehicle (for example the Pelican at
   the start of *The Silent Cartographer*), players 3 and 4 sit in a free seat next to them. If there is no free
   seat they travel hidden with them and appear at their side when they get out.
-- **Scripted moves:** when a mission moves or freezes player 1 or 2 (cutscenes, teleports), player 3 or 4 follows.
+- **Scripted moves:** what a mission does to player 1 (sit them in a Pelican, take them out, move or freeze them for
+  a cutscene) also happens to player 3, and player 4 copies player 2 the same way.
 - **Respawn:** a dead player comes back in about 3 seconds, even during combat.
 - **Extra vehicles:** in *Halo*, with 4 players, a second Warthog appears next to the one the Pelican drops. In
   *Two Betrayals* there is one extra Banshee for each player beyond 2.
@@ -144,11 +145,28 @@ your part (top left) stretched to your whole monitor; your friends still get the
 While you play, press **F2** (with the game as the active window) or hold **View/Back** on your controller for
 1 second to open the Co Op Evolved menu over the game, without leaving MCC. It has your armor color and skin,
 player 1 full screen (same as F6), names over players, full-screen cutscenes, the subtitle options (including
-**Also in my part**, the subtitle copy in your part with F6) and who is connected, with **Kick** (it asks
-first) and **Reload Mission** for friends who connected late. Changes are saved in the panel as if you had made them there.
-- Mouse, arrows + Enter, or the controller's D-pad + A. **F2** or **B** closes it; Backspace closes an open list.
+**Also in my part**, the subtitle copy in your part with F6) and who is connected. Changes are saved in the panel as if
+you had made them there.
+- Next to each friend: **Reappear** (puts them back on the map), **Teleport** (brings them next to you), **Kill** (their
+  character dies and comes back, for someone who is stuck) and **Kick** (it asks first). **Reload Mission** lets in the
+  friends who connected late.
+- Mouse, arrows + Enter, or the controller's D-pad + A. **F2**, **Esc** or **B** closes it (Esc also opens MCC's pause
+  menu, as always); Backspace closes an open list.
 - Only you see it: it is not in your friends' video. Your character stands still while it is open.
-- Esc is not used: it opens MCC's pause menu.
+
+### Go to a player, Reappear and Suicide (F2)
+Every player has them in their F2 menu (the host in the game's F2, friends in their client's F2):
+- **Go to P1…P4**: your character appears next to that player. If they are in a vehicle with a free seat,
+  you sit beside them; if you are in a vehicle, you get out first. Use it when someone is stuck, falls behind or
+  ends up outside the map. Only the host can use it, unless **Friends can teleport** is ticked in the host's panel
+  or F2 menu (off by default).
+- **Reappear**: puts your character back on the map where it stands (or next to a teammate if it is in the void).
+  Use it when the others cannot see you or you take no damage: the game thinks you are outside the map.
+- **Suicide** (it asks first): your character dies and comes back like after any death. If everyone else is dead
+  too, the game goes back to the last checkpoint, as in normal co-op.
+- **Suicide** and the host's **Kill** work at any moment, even in a cutscene or with the character frozen. The others
+  wait until the cutscene ends.
+- Friends need v1.0.2 or newer; an older client simply does not show them.
 
 ### Armor colors
 MCC's armor customization only applies to multiplayer, so the game mod paints each player's armor in the
@@ -257,7 +275,7 @@ For players 2, 3 and 4. You do **not** need Halo, Steam or MCC: the game runs on
 ### Keys
 | Key | What it does |
 |-----|--------------|
-| **F2** | Menu: armor color, skin, volume, subtitles, sensitivity, controls, disconnect |
+| **F2** | Menu: go to a player, reappear, suicide, armor color, skin, volume, subtitles, sensitivity, controls, disconnect |
 | **F1** | Stats: ping, video FPS, Mbps, lost frames |
 | **F3** | Mute / unmute the game sound |
 | **F11** or **Alt+Enter** | Full screen / window |
@@ -285,6 +303,9 @@ For players 2, 3 and 4. You do **not** need Halo, Steam or MCC: the game runs on
 - **"The host is not responding":** check the IP, that Radmin VPN is connected (ping the host from Radmin)
   and that the host has Co Op Evolved open in **Host a game**.
 - **"Waiting for video...":** the host has not opened MCC yet, or their panel shows the game mod missing.
+- **You hear the game but the video does not arrive:** ask the host to look at your card in their panel. If it shows
+  more than 0 fps, the firewall on your PC is blocking the video: allow `CoOpEvolved.exe` in *Windows Firewall → Allow
+  an app*, with private and public networks ticked.
 - **"That player is already taken":** another friend picked your number; pick another one.
 - **"You joined with the mission already started":** you are watching; you will play when the host reloads the
   mission (F2 → *Reload Mission*).
@@ -329,7 +350,7 @@ as host: it installs the mod by itself when MCC is closed.
 ## Uninstall
 
 Press **Remove mod** in the host panel (with MCC closed). It deletes `VERSION.dll`, `coopevolved-juego.ini` and
-`coopevolved-juego.log` from the game's `mcc\binaries\win64` folder; you can also delete them by hand.
+`coopevolved-juego.log` (and the logs of the last 3 games, `-1` to `-3`) from the game's `mcc\binaries\win64` folder; you can also delete them by hand.
 Then in Steam: right-click MCC → Properties → Installed Files → **Verify integrity**.
 Finally delete the `CoOpEvolved` folder: its `.ini` and `.log` files are the only other place where Co Op Evolved
 keeps anything (your settings, and the names and Radmin IPs of the players who connected). It writes nothing to

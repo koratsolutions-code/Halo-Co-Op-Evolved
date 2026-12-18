@@ -86,8 +86,8 @@ Las misiones originales solo tienen lugar para 2 jugadores. Con 3 o 4 jugadores 
 - **Pelican y otros vehículos:** cuando la misión sube a los jugadores 1 y 2 a un vehículo (por ejemplo el Pelican
   del principio de *The Silent Cartographer*), los jugadores 3 y 4 se sientan en un asiento libre a su lado. Si no
   hay asiento libre viajan escondidos con ellos y aparecen a su lado cuando se bajan.
-- **Movimientos del guion:** cuando la misión mueve o congela al jugador 1 o 2 (cinemáticas, teletransportes), el
-  jugador 3 o 4 lo sigue.
+- **Movimientos del guion:** lo que la misión le hace al jugador 1 (subirlo a un Pelican, bajarlo, moverlo o congelarlo
+  para una cinemática) también le pasa al jugador 3, y el 4 copia al 2 de la misma forma.
 - **Reaparecer:** un jugador muerto vuelve en unos 3 segundos, aunque haya combate.
 - **Vehículos extra:** en *Halo*, con 4 jugadores, aparece un segundo Warthog junto al que suelta el Pelican. En
   *Two Betrayals* hay un Banshee extra por cada jugador después del segundo.
@@ -147,11 +147,27 @@ Mientras juegas, presiona **F2** (con el juego como ventana activa) o mantén **
 para abrir el menú de Co Op Evolved sobre el juego, sin salir de MCC. Tiene tu color de armadura y tu skin, el
 jugador 1 a pantalla completa (lo mismo que F6), los nombres sobre los jugadores, las cinemáticas completas, las
 opciones de subtítulos (incluida **También en mi parte**, la copia de los subtítulos en tu parte con F6) y quién
-está conectado, con **Expulsar** (pregunta antes) y **Recargar misión** para los amigos que llegaron tarde. Los cambios se guardan en el panel como si los hubieras hecho
-ahí.
-- Mouse, flechas + Enter, o la cruceta + A del mando. **F2** o **B** lo cierran; Retroceso cierra una lista abierta.
+está conectado. Los cambios se guardan en el panel como si los hubieras hecho ahí.
+- Junto a cada amigo: **Reaparecer** (lo vuelve a meter en el mapa), **Teletransportar** (lo trae a tu lado), **Matar**
+  (su personaje muere y reaparece, para alguien que quedó atascado) y **Expulsar** (pregunta antes). **Recargar misión**
+  deja entrar a los amigos que llegaron tarde.
+- Mouse, flechas + Enter, o la cruceta + A del mando. **F2**, **Esc** o **B** lo cierran (Esc además abre la pausa de
+  MCC, como siempre); Retroceso cierra una lista abierta.
 - Solo lo ves tú: no sale en el video de tus amigos. Tu personaje se queda quieto mientras está abierto.
-- Esc no se usa: abre el menú de pausa de MCC.
+
+### Ir junto a un jugador, Reaparecer y Suicidarse (F2)
+Todos los jugadores los tienen en su menú F2 (el host en el F2 del juego, los amigos en el F2 de su cliente):
+- **Ir junto a P1…P4**: tu personaje aparece al lado de ese jugador. Si va en un vehículo con un asiento libre,
+  te sientas a su lado; si tú vas en un vehículo, primero te bajas. Sirve cuando alguien se queda atascado, se
+  queda atrás o termina fuera del mapa. Solo puede usarlo el host, salvo que marque **Los amigos pueden
+  teletransportarse** en su panel o en su menú F2 (apagado de fábrica).
+- **Reaparecer**: vuelve a meter a tu personaje en el mapa donde está (o junto a un compañero si está en el vacío).
+  Úsalo cuando los demás no te ven o no recibes daño: el juego cree que estás fuera del mapa.
+- **Suicidarse** (pregunta antes): tu personaje muere y reaparece como después de cualquier muerte. Si todos los
+  demás también están muertos, el juego vuelve al último checkpoint, como en el cooperativo normal.
+- **Suicidarse** y el **Matar** del host funcionan en cualquier momento, también en una cinemática o con el personaje
+  congelado. Los demás esperan a que termine la cinemática.
+- Los amigos necesitan la v1.0.2 o más nueva; un cliente anterior simplemente no los muestra.
 
 ### Colores de armadura
 La personalización de armadura de MCC solo vale en multijugador, así que el mod del juego pinta la armadura
@@ -263,7 +279,7 @@ Para los jugadores 2, 3 y 4. **No** necesitas Halo, Steam ni MCC: el juego corre
 ### Teclas
 | Tecla | Qué hace |
 |-------|----------|
-| **F2** | Menú: color de armadura, skin, volumen, subtítulos, sensibilidad, controles, desconectar |
+| **F2** | Menú: ir junto a un jugador, reaparecer, suicidarse, color de armadura, skin, volumen, subtítulos, sensibilidad, controles, desconectar |
 | **F1** | Estadísticas: ping, FPS del video, Mbps, fotogramas perdidos |
 | **F3** | Silenciar / activar el sonido del juego |
 | **F11** o **Alt+Enter** | Pantalla completa / ventana |
@@ -292,6 +308,9 @@ Para los jugadores 2, 3 y 4. **No** necesitas Halo, Steam ni MCC: el juego corre
 - **"El host no responde":** revisa la IP, que Radmin VPN esté conectado (haz ping al host desde Radmin) y
   que el host tenga Co Op Evolved abierto en **Crear partida**.
 - **"Esperando video...":** el host todavía no abre MCC, o su panel muestra que falta el mod del juego.
+- **Escuchas el juego pero no llega el video:** pídele al host que mire tu tarjeta en su panel. Si muestra más de 0 fps,
+  el firewall de tu PC está bloqueando el video: permite `CoOpEvolved.exe` en *Firewall de Windows → Permitir una
+  aplicación*, con redes privadas y públicas marcadas.
 - **"Ese jugador ya está ocupado":** otro amigo eligió tu número; elige otro.
 - **"Entraste con la misión ya empezada":** estás mirando; jugarás cuando el host recargue la misión
   (F2 → *Recargar misión*).
@@ -336,7 +355,7 @@ abre Co Op Evolved como host: instala el mod solo cuando MCC está cerrado.
 ## Desinstalar
 
 Presiona **Quitar mod** en el panel del host (con MCC cerrado). Borra `VERSION.dll`, `coopevolved-juego.ini` y
-`coopevolved-juego.log` de la carpeta `mcc\binaries\win64` del juego; también puedes borrarlos a mano.
+`coopevolved-juego.log` (y los logs de las últimas 3 partidas, `-1` a `-3`) de la carpeta `mcc\binaries\win64` del juego; también puedes borrarlos a mano.
 Después en Steam: clic derecho en MCC → Propiedades → Archivos instalados → **Verificar integridad**.
 Por último borra la carpeta `CoOpEvolved`: sus archivos `.ini` y `.log` son el único otro lugar donde Co Op Evolved
 guarda algo (tu configuración, y los nombres e IPs de Radmin de los jugadores que se conectaron). No escribe nada

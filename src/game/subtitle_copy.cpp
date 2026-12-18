@@ -24,8 +24,9 @@ constexpr float k_band_top = 0.80f, k_band_bottom = 0.92f;
 // cortado que ya está ahí.
 constexpr float k_band_center = 0.72f;
 
-Blitter g_blitter;
-OwnTexture g_band;  // copia de la franja: el back buffer no se puede leer y escribir en el mismo dibujo
+// Sin destructor al cerrarse MCC (ver cinematic.cpp).
+Blitter& g_blitter = *new Blitter;
+OwnTexture& g_band = *new OwnTexture;  // copia de la franja: el back buffer no se puede leer y escribir en el mismo dibujo
 bool g_was_drawing = false;
 
 }  // namespace

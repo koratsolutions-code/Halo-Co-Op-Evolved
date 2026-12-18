@@ -27,6 +27,19 @@ constexpr int k_remote = 3;  // J2-J4 = slots XInput 0, 1, 2
 std::mutex g_pads_mutex;
 proto::GamepadState g_pads[k_remote]{};
 DWORD g_packet[k_remote] = {};
+ULONGLONG g_pads_at = 0;  // cuándo llegó el último estado (0: ninguno, o ya se soltaron)
+
+// Con g_pads_mutex. El launcher manda los mandos cada 50 ms: si dejó de hacerlo (se cerró o se colgó), se sueltan; si
+// no, los personajes de los amigos seguían caminando o disparando con lo último que había llegado.
+void release_stale_pads() {
+    if (!g_pads_at || GetTickCount64() - g_pads_at < 1000) return;
+    g_pads_at = 0;
+    const proto::GamepadState none;
+    for (int i = 0; i < k_remote; ++i) {
+        if (memcmp(&g_pads[i], &none, sizeof(none)) != 0) ++g_packet[i];
+        g_pads[i] = none;
+    }
+}
 
 using GetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 using SetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
@@ -37,6 +50,7 @@ DWORD WINAPI hooked_get_state(DWORD slot, XINPUT_STATE* state) {
     if (slot < DWORD(k_remote)) {
         if (!state) return ERROR_BAD_ARGUMENTS;
         std::lock_guard lock(g_pads_mutex);
+        release_stale_pads();
         const proto::GamepadState& pad = g_pads[slot];
         state->dwPacketNumber = g_packet[slot];
         state->Gamepad.wButtons = pad.buttons;
@@ -135,13 +149,18 @@ uint64_t g_ids[k_players] = {};
 std::atomic<int> g_player_count{k_players};
 std::atomic<bool> g_block_host{false};  // menú F2 del host abierto
 
-int connected_players() {
-    proto::VideoConfig config;
-    if (!video_config(config)) return k_players;
+// J1 más hasta el amigo conectado con el número más alto, según esa configuración del host.
+int connected_in(const proto::VideoConfig& config) {
     int count = 1;
     for (int i = 0; i < k_players - 1; ++i)
         if (config.targets[i].active) count = i + 2;
     return count;
+}
+
+int connected_players() {
+    proto::VideoConfig config;
+    if (!video_config(config)) return k_players;
+    return connected_in(config);
 }
 float(__fastcall* g_delta_time)(int64_t) = nullptr;
 
@@ -587,6 +606,11 @@ void reload_if_requested() {
     if (!g_reload_requested.exchange(false)) return;
     LastLoad& last = g_last_load;
     if (!last.valid || !g_original_load_level) return;
+    // Entre el clic y este cuadro pudo cerrarse Co Op Evolved Host o irse el amigo: recargar ya no sumaría a nadie.
+    if (local_players_waiting() <= 0) {
+        log_write("Jugadores: ya no hay nadie esperando, la misión no se recarga");
+        return;
+    }
     log_write("Jugadores: recargando la misión con %d jugadores (tenía %d)", connected_players(), mission_players());
     g_original_load_level(last.commands, &last.text_pointer, last.difficulty, last.is_new, last.fill);
 }
@@ -621,6 +645,7 @@ bool is_mcc() {
 
 void local_players_set_pads(const proto::Pads& pads) {
     std::lock_guard lock(g_pads_mutex);
+    g_pads_at = GetTickCount64();
     for (int i = 0; i < k_remote; ++i) {
         if (memcmp(&g_pads[i], &pads.pads[i], sizeof(proto::GamepadState)) != 0) ++g_packet[i];
         g_pads[i] = pads.pads[i];
@@ -636,9 +661,14 @@ bool local_players_own_input() {
 }
 
 int local_players_waiting() {
+    // Sin Co Op Evolved Host (cerrado, o callado más de 1,5 s) connected_players() da 4, para las misiones que se
+    // empiezan sin él. Aquí eso no es "hay amigos esperando": el aviso y "Recargar misión" salían sin nadie conectado
+    // e invitaban a perder el progreso.
+    proto::VideoConfig config;
+    if (!video_config(config)) return 0;
     int mission = mission_players();
     if (!g_original_key_state || !g_last_load.valid || mission < 1 || mission > k_players) return 0;
-    int connected = connected_players();
+    int connected = connected_in(config);
     return connected > mission ? connected - mission : 0;
 }
 

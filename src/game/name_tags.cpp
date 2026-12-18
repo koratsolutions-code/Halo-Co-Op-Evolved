@@ -1,4 +1,5 @@
 #include "name_tags.h"
+#include "cinematic.h"
 #include "halo1_players.h"
 #include "log.h"
 #include "split_layout.h"
@@ -20,11 +21,16 @@ namespace {
 // el centro del cuerpo, en unidades de Halo (1 unidad ≈ 3 m).
 constexpr float k_eye_height = 0.62f;
 constexpr float k_label_height = 0.42f;
+// Sentado en un vehículo, la posición de los pies es relativa al vehículo y no sirve: los ojos se calculan desde el
+// centro del cuerpo, que siempre está en coordenadas del mundo. Es una aproximación (la cámara del conductor va
+// detrás del vehículo): los nombres de los que están lejos quedan bien, los del mismo vehículo no tanto.
+constexpr float k_seated_eye_height = 0.3f;
 
 // ImGui propio (otro DLL cargado en el juego puede tener el suyo; cada uno usa su contexto).
 ImGuiContext* g_imgui = nullptr;
 ID3D11Device* g_device = nullptr;
 ImFont* g_font = nullptr;
+ULONGLONG g_imgui_retry = 0;  // después de un fallo, no antes de este momento (GetTickCount64)
 
 bool ensure_imgui(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (g_imgui && g_device == device) return true;
@@ -33,7 +39,10 @@ bool ensure_imgui(ID3D11Device* device, ID3D11DeviceContext* context) {
         ImGui_ImplDX11_Shutdown();
         ImGui::DestroyContext(g_imgui);
         g_imgui = nullptr;
+        g_font = nullptr;
     }
+    // Falló hace poco: no se arma todo otra vez en cada cuadro (cada intento lee la fuente y compila los shaders).
+    if (GetTickCount64() < g_imgui_retry) return false;
     g_imgui = ImGui::CreateContext();
     ImGui::SetCurrentContext(g_imgui);
     ImGuiIO& io = ImGui::GetIO();
@@ -45,8 +54,19 @@ bool ensure_imgui(ID3D11Device* device, ID3D11DeviceContext* context) {
     g_font = io.Fonts->AddFontFromFileTTF(font, 30.0f, nullptr, ranges);
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     g_device = device;
-    bool ok = ImGui_ImplDX11_Init(device, context);
+    // La fuente, los shaders y la textura de la fuente se arman ya (ImGui los deja para el primer cuadro, y ahí un
+    // fallo no se ve). Si algo falla no queda nada a medias: con g_imgui y g_device puestos, el cuadro siguiente daba
+    // true y se dibujaba con un ImGui sin su parte de DirectX.
+    bool ok = ImGui_ImplDX11_Init(device, context) && io.Fonts->Build() && ImGui_ImplDX11_CreateDeviceObjects();
     log_write("Nombres: dibujo %s", ok ? "listo" : "FALLÓ");
+    if (!ok) {
+        if (io.BackendRendererUserData) ImGui_ImplDX11_Shutdown();
+        ImGui::DestroyContext(g_imgui);
+        g_imgui = nullptr;
+        g_device = nullptr;
+        g_font = nullptr;
+        g_imgui_retry = GetTickCount64() + 5000;
+    }
     return ok;
 }
 
@@ -82,6 +102,9 @@ void name_tags_start() {
 void name_tags_draw(IDXGISwapChain* swap_chain) {
     proto::VideoConfig config;
     if (!video_config(config) || !config.name_tags) return;
+    // En las cinemáticas el juego dibuja una sola imagen sobre toda la pantalla: no hay cámaras de jugadores con las
+    // que ubicar los nombres (y saldrían encima de la cinemática, también en el video de los amigos).
+    if (cinematic_now()) return;
     Halo1Player players[4];
     if (!halo1_players_read(players)) return;
     int alive = 0;
@@ -125,7 +148,8 @@ void name_tags_draw(IDXGISwapChain* swap_chain) {
             const float qx = float(view.x), qy = float(view.y), qw = float(view.width), qh = float(view.height);
             const float aspect = qw / qh;
             // Cámara en primera persona del jugador que mira (su parte de la pantalla dividida).
-            Vec3 eye{v.position[0], v.position[1], v.position[2] + k_eye_height};
+            Vec3 eye = v.seated ? Vec3{v.center[0], v.center[1], v.center[2] + k_seated_eye_height}
+                                : Vec3{v.position[0], v.position[1], v.position[2] + k_eye_height};
             Vec3 forward = normalize({v.look[0], v.look[1], v.look[2]});
             Vec3 right = normalize(cross(forward, world_up));
             Vec3 up = cross(right, forward);

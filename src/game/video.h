@@ -11,3 +11,5 @@ void video_start();                              // hilo de control (configuraci
 void video_on_frame(IDXGISwapChain* swap_chain);  // desde el hook de Present, hilo de render del juego
 // Última configuración del launcher; false si Co Op Evolved Host no la manda hace más de 1,5 s.
 bool video_config(proto::VideoConfig& out);
+// Lo que el host les permite a los amigos (llega junto con cada VideoConfig; false: todavía no llegó).
+bool video_host_rules(proto::HostRules& out);

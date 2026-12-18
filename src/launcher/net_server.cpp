@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -25,8 +26,6 @@ struct Slot {
     uint32_t last_sequence = 0;
     unsigned inputs = 0;             // contador de la ventana actual
     unsigned inputs_per_second = 0;  // último valor medido
-    uint32_t keyframe_requests = 0;
-    ULONGLONG last_keyframe_request = 0;  // para no aceptar más de 4 por segundo
     uint32_t armor_color = 0;  // ArmorRgb (lo manda el cliente)
     uint8_t skin = 0;         // índice en k_skins (lo manda el cliente)
     uint8_t subtitles = 1;    // 0: no quiere la copia de los subtítulos (lo manda el cliente)
@@ -35,20 +34,70 @@ struct Slot {
     uint32_t look_sequence = 0;
     double yaw_total = 0, pitch_total = 0;
     ULONGLONG last_look = 0;
+    // Menú F2 del amigo (suicidarse / ir junto a otro): id del último pedido, para no pasar sus repeticiones.
+    bool action_started = false;
+    uint32_t last_action_id = 0;
 };
+
+// Límite de ritmo: deja pasar hasta `burst` seguidos y después uno cada `refill_ms`.
+struct Bucket {
+    int tokens = 0;
+    ULONGLONG refilled = 0;  // hasta cuándo están contadas las fichas nuevas (0: sin estrenar, o sea lleno)
+
+    bool take(int burst, ULONGLONG refill_ms) {
+        ULONGLONG now = GetTickCount64();
+        if (!refilled) {
+            tokens = burst;
+            refilled = now;
+        }
+        ULONGLONG fresh = (now - refilled) / refill_ms;
+        if (fresh) {
+            tokens = int(std::min(ULONGLONG(burst), ULONGLONG(tokens) + fresh));
+            refilled += fresh * refill_ms;
+        }
+        if (tokens <= 0) return false;
+        --tokens;
+        return true;
+    }
+};
+
+// Lo que es del lugar (jugador 2, 3 o 4) y no de quien lo ocupa ahora. release_slot no lo toca: si cada conexión
+// lo dejara en cero, quien entra y sale sin parar se saltaría estos límites.
+struct Place {
+    // Fotogramas completos pedidos: el DLL del juego manda uno cada vez que este número cambia, y recuerda el
+    // último que vio aunque el lugar cambie de dueño. Por eso no vuelve a 0 y sube también con cada entrada: si no,
+    // el primer pedido de quien entra podía coincidir con el número recordado y perderse.
+    uint32_t keyframe_requests = 0;
+    ULONGLONG last_keyframe_request = 0;  // para no aceptar más de 4 por segundo
+    // Pedidos del menú F2 del amigo: cada uno va al juego y deja una línea en el log.
+    Bucket actions;
+    unsigned actions_ignored = 0;  // los que pasaron el límite y todavía no se avisaron en el log
+    ULONGLONG actions_ignored_log = 0;
+};
+
+// Un pedido del menú F2 se hace a mano (abrir el menú y elegir; el menú se cierra con cada pedido) y el juego hace
+// como mucho uno por segundo y por jugador. Con cinco seguidos y después uno cada 500 ms, un pedido solo se ignora
+// si ya pasaron otros cinco en los 2,5 s anteriores: eso no sale de clics, sale de un programa.
+constexpr int k_action_burst = 5;
+constexpr ULONGLONG k_action_refill_ms = 500;
 
 SOCKET g_socket = INVALID_SOCKET;
 std::thread g_thread;
 std::atomic<bool> g_running{false};
 std::mutex g_mutex;
+// El hilo del servidor usa g_socket hasta que termina. Los demás hilos solo con g_mutex o con g_send_mutex tomado:
+// net_server_stop lo cierra con los dos. El audio usa g_send_mutex para no tener g_mutex durante el envío.
+std::mutex g_send_mutex;
 Slot g_slots[k_remote_players];
+Place g_places[k_remote_players];  // con g_mutex
 std::atomic<int> g_fps{60};
 proto::VideoStatus g_video_status;
 ULONGLONG g_video_status_time = 0;
 HostOptions g_host_options;  // con g_mutex
 proto::HostMenu g_host_menu;  // con g_mutex
 bool g_host_menu_pending = false;
-int g_host_kick = 0;  // con g_mutex
+proto::HostRules g_host_rules;  // con g_mutex: lo último que llegó del menú F2 del host
+bool g_host_rules_pending = false;
 
 // Expulsados hace poco (con g_mutex): su IP no puede volver a entrar durante un minuto. Sin contraseña, así un
 // desconocido de la red de Radmin no vuelve a tomar el lugar apenas lo echan; un amigo puede volver al rato.
@@ -71,6 +120,63 @@ void block(const sockaddr_in& from) {
         if (b.ip == from.sin_addr.s_addr || b.until < slot->until) slot = &b;
     slot->ip = from.sin_addr.s_addr;
     slot->until = GetTickCount64() + k_kick_block_ms;
+}
+
+// Entradas por IP (con g_mutex): como mucho 5 en 10 s. Cada entrada hace que el juego abra un codificador de video
+// en su hilo de dibujo y deja líneas en el log, así que alguien de la red que entrara y saliera sin parar frenaría
+// el juego y llenaría el disco. Una persona no llega a ese ritmo ni reconectándose varias veces seguidas.
+constexpr int k_joins_per_window = 5;
+constexpr ULONGLONG k_join_window_ms = 10000;
+struct Joins {
+    uint32_t ip = 0;
+    ULONGLONG last = 0;                        // el último intento (0: renglón sin usar)
+    ULONGLONG times[k_joins_per_window] = {};  // las últimas entradas (0: ninguna); la más vieja se reemplaza
+} g_joins[16];
+
+// true si esta IP puede entrar ahora; en ese caso la entrada queda anotada.
+bool join_allowed(const sockaddr_in& from) {
+    ULONGLONG now = GetTickCount64();
+    Joins* entry = nullptr;
+    Joins* unused = &g_joins[0];  // para una IP nueva: el renglón que hace más tiempo no se usa
+    for (Joins& j : g_joins) {
+        if (j.last && j.ip == from.sin_addr.s_addr) entry = &j;
+        if (j.last < unused->last) unused = &j;
+    }
+    if (!entry) {
+        entry = unused;
+        *entry = Joins{};
+        entry->ip = from.sin_addr.s_addr;
+    }
+    entry->last = now;
+    ULONGLONG* oldest = &entry->times[0];
+    for (ULONGLONG& time : entry->times)
+        if (time < *oldest) oldest = &time;
+    if (*oldest && now - *oldest < k_join_window_ms) return false;  // ya van 5 en los últimos 10 s
+    *oldest = now;
+    return true;
+}
+
+// Líneas de conexión y de desconexión en el log (con g_mutex). El límite es uno solo para todas: en la red local
+// se puede cambiar de IP y esquivar la cuenta por IP. En una partida normal son pocas (tres amigos que entran o
+// salen a la vez): pasan hasta 12 seguidas y después una por segundo; de las demás solo queda cuántas fueron.
+Bucket g_join_log;
+unsigned g_join_log_omitted = 0;
+ULONGLONG g_join_log_omitted_time = 0;  // cuándo se omitió la última
+
+void log_omitted_joins() {
+    if (!g_join_log_omitted) return;
+    log_write("(%u líneas de conexión y desconexión omitidas: eran demasiadas seguidas)", g_join_log_omitted);
+    g_join_log_omitted = 0;
+}
+
+bool join_log_allowed() {
+    if (!g_join_log.take(12, 1000)) {
+        ++g_join_log_omitted;
+        g_join_log_omitted_time = GetTickCount64();
+        return false;
+    }
+    log_omitted_joins();  // antes de la línea que sí se escribe
+    return true;
 }
 
 // El nombre llega tal cual de la red: se deja solo UTF-8 válido (sin cortar una letra por la mitad) y sin
@@ -105,6 +211,13 @@ void clean_nickname(char* name, size_t size) {
     memcpy(name, out + start, used - start);
 }
 
+// Con g_mutex tomado.
+proto::HostRules current_rules() {
+    proto::HostRules rules;
+    rules.friends_teleport = g_host_options.friends_teleport ? 1 : 0;
+    return rules;
+}
+
 // Con g_mutex tomado. Le dice al DLL del juego a quién mandar cada cuadrante y qué nombres y colores poner.
 void send_video_config() {
     proto::VideoConfig config;
@@ -124,7 +237,7 @@ void send_video_config() {
         config.targets[i].active = g_slots[i].connected ? 1 : 0;
         config.targets[i].ip = g_slots[i].address.sin_addr.s_addr;
         config.targets[i].port = g_slots[i].address.sin_port;
-        config.targets[i].keyframe_requests = g_slots[i].keyframe_requests;
+        config.targets[i].keyframe_requests = g_places[i].keyframe_requests;
         if (g_slots[i].connected) {
             memcpy(config.names[i + 1], g_slots[i].nickname, sizeof(config.names[i + 1]));
             config.armor_colors[i + 1] = g_slots[i].armor_color;
@@ -137,6 +250,9 @@ void send_video_config() {
     game.sin_port = htons(proto::k_video_control_port);
     game.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sendto(g_socket, reinterpret_cast<const char*>(&config), sizeof(config), 0, reinterpret_cast<sockaddr*>(&game),
+           sizeof(game));
+    proto::HostRules rules = current_rules();  // para la casilla del menú F2 del host
+    sendto(g_socket, reinterpret_cast<const char*>(&rules), sizeof(rules), 0, reinterpret_cast<sockaddr*>(&game),
            sizeof(game));
 }
 
@@ -180,7 +296,8 @@ void send_to(const sockaddr_in& to, const T& message) {
 void release_slot(int index, const char* why) {
     Slot& slot = g_slots[index];
     if (!slot.connected) return;
-    log_write("Jugador %d (%s) desconectado: %s", index + k_first_remote_player, slot.nickname, why);
+    if (join_log_allowed())
+        log_write("Jugador %d (%s) desconectado: %s", index + k_first_remote_player, slot.nickname, why);
     slot = Slot{};
     pads_reset(index + k_first_remote_player);
 }
@@ -191,12 +308,26 @@ int slot_of(const sockaddr_in& from) {
     return -1;
 }
 
+// Con g_mutex tomado. Expulsa a quien esté en ese lugar: su IP no puede volver a entrar durante un minuto.
+void kick_locked(int index) {
+    if (index < 0 || index >= k_remote_players || !g_slots[index].connected) return;
+    proto::Kicked kicked;
+    send_to(g_slots[index].address, kicked);
+    block(g_slots[index].address);
+    release_slot(index, "expulsado por el host");
+}
+
+// Un cliente conectado manda su mando cada 4 ms: si de un lugar no llega nada en este tiempo, ese cliente ya no está
+// (se cerró mal, o se perdió su aviso de salida), aunque el lugar todavía no haya vencido.
+constexpr ULONGLONG k_gone_ms = 1000;
+
 void handle_hello(const proto::Hello& hello, const sockaddr_in& from) {
     proto::Welcome welcome;
     welcome.player = hello.player;
     int index = hello.player - k_first_remote_player;
     char ip[64];
     format_address(from, ip, sizeof(ip));
+    bool too_many = false;
 
     if (hello.version != proto::k_version) {
         welcome.reason = proto::Reason::bad_version;
@@ -206,9 +337,19 @@ void handle_hello(const proto::Hello& hello, const sockaddr_in& from) {
         welcome.reason = proto::Reason::bad_player;
     } else {
         Slot& slot = g_slots[index];
-        if (slot.connected && !same_address(slot.address, from)) {
+        bool mine = slot.connected && same_address(slot.address, from);
+        // La misma persona vuelve a entrar después de que su cliente se cerró mal: misma IP, otro puerto (cada
+        // conexión usa uno nuevo) y el cliente anterior ya no está. No se la rechaza hasta que venza el lugar.
+        bool returned = slot.connected && !mine && slot.address.sin_addr.s_addr == from.sin_addr.s_addr &&
+                        GetTickCount64() - slot.last_seen > k_gone_ms;
+        if (slot.connected && !mine && !returned) {
             welcome.reason = proto::Reason::slot_taken;
+        } else if (!mine && !join_allowed(from)) {
+            // Demasiadas entradas seguidas desde esta IP (el cliente lo reintenta: se pasa solo a los 10 s).
+            welcome.reason = proto::Reason::too_many;
+            too_many = true;
         } else {
+            if (returned) release_slot(index, "volvió a entrar desde otro puerto");
             // Si esta misma persona estaba en otro jugador, lo suelta.
             int previous = slot_of(from);
             if (previous >= 0 && previous != index) release_slot(previous, "cambió de jugador");
@@ -221,14 +362,19 @@ void handle_hello(const proto::Hello& hello, const sockaddr_in& from) {
             slot.last_sequence = 0;
             slot.look_started = false;
             welcome.accepted = 1;
-            if (is_new) log_write("Jugador %d conectado: \"%s\" desde %s", hello.player, slot.nickname, ip);
+            if (is_new) {
+                ++g_places[index].keyframe_requests;  // un fotograma completo para quien entra (ver Place)
+                if (join_log_allowed())
+                    log_write("Jugador %d conectado: \"%s\" desde %s", hello.player, slot.nickname, ip);
+            }
         }
     }
     // Alguien que insiste miles de veces no llena el log: como mucho una línea por segundo.
     static ULONGLONG last_rejected_log = 0;
     if (!welcome.accepted && GetTickCount64() - last_rejected_log >= 1000) {
         last_rejected_log = GetTickCount64();
-        log_write("Rechazado %s como jugador %d (motivo %d)", ip, hello.player, int(welcome.reason));
+        log_write("Rechazado %s como jugador %d (motivo %d)%s", ip, hello.player, int(welcome.reason),
+                  too_many ? ": demasiadas entradas seguidas desde esa IP" : "");
     }
     send_to(from, welcome);
 }
@@ -283,6 +429,51 @@ void handle_mouse_look(const proto::MouseLook& look, const sockaddr_in& from) {
            sizeof(game));
 }
 
+// Menú F2 de un amigo: suicidarse o ir junto a otro jugador. Va al DLL del juego una sola vez por pedido y con el
+// número de jugador del lugar que ocupa quien lo mandó. Con g_mutex tomado.
+void handle_player_action(const proto::PlayerAction& action, const sockaddr_in& from) {
+    int index = slot_of(from);
+    if (index < 0) return;
+    Slot& slot = g_slots[index];
+    slot.last_seen = GetTickCount64();
+    if (slot.action_started && action.id <= slot.last_action_id) return;  // repetición o paquete viejo
+    slot.action_started = true;
+    slot.last_action_id = action.id;
+    // Ir junto a uno mismo no existe en el menú del cliente: no se le pasa al juego.
+    bool valid = action.action == proto::Action::suicide || action.action == proto::Action::reappear ||
+                 (action.action == proto::Action::teleport && action.target >= 1 && action.target <= 4 &&
+                  action.target != index + k_first_remote_player);
+    if (!valid) return;
+    // Más pedidos nuevos de los que se pueden hacer a mano: se ignoran, sin una línea en el log por cada uno
+    // (server_thread avisa cada tanto cuántos fueron).
+    Place& place = g_places[index];
+    if (!place.actions.take(k_action_burst, k_action_refill_ms)) {
+        ++place.actions_ignored;
+        return;
+    }
+    // El host decide si los amigos pueden teletransportarse. Se corta aquí y no solo en el botón del cliente: así
+    // tampoco puede uno viejo o modificado.
+    if (action.action == proto::Action::teleport && !g_host_options.friends_teleport) {
+        log_write("Jugador %d quiso ir junto al jugador %d: el host tiene apagado el teletransporte de los amigos",
+                  index + k_first_remote_player, action.target);
+        return;
+    }
+    proto::PlayerAction forward = action;
+    forward.player = uint8_t(index + k_first_remote_player);
+    sockaddr_in game{};
+    game.sin_family = AF_INET;
+    game.sin_port = htons(proto::k_video_control_port);
+    game.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(g_socket, reinterpret_cast<const char*>(&forward), sizeof(forward), 0, reinterpret_cast<sockaddr*>(&game),
+           sizeof(game));
+    if (action.action == proto::Action::suicide)
+        log_write("Jugador %d se suicida (menú F2)", forward.player);
+    else if (action.action == proto::Action::reappear)
+        log_write("Jugador %d vuelve a entrar en el mapa (menú F2)", forward.player);
+    else
+        log_write("Jugador %d va junto al jugador %d (menú F2)", forward.player, action.target);
+}
+
 void server_thread() {
     char buffer[1500];
     ULONGLONG last_rate = GetTickCount64();
@@ -317,10 +508,14 @@ void server_thread() {
                                         index + k_first_remote_player > g_video_status.local_players;
                         pong.host_subtitles = !g_host_options.hide_subtitles && g_host_options.copy_subtitles;
                         send_to(from, pong);
+                        send_to(from, current_rules());
                     }
                     break;
                 case proto::Type::mouse_look:
                     if (auto* m = proto::as<proto::MouseLook>(buffer, size)) handle_mouse_look(*m, from);
+                    break;
+                case proto::Type::player_action:
+                    if (auto* m = proto::as<proto::PlayerAction>(buffer, size)) handle_player_action(*m, from);
                     break;
                 case proto::Type::player_options:
                     if (auto* m = proto::as<proto::PlayerOptions>(buffer, size)) {
@@ -338,9 +533,9 @@ void server_thread() {
                 case proto::Type::keyframe_request: {
                     int index = slot_of(from);
                     // Cada pedido hace una imagen completa (pesada): más de 4 por segundo no ayudan y saturan la subida.
-                    if (index >= 0 && GetTickCount64() - g_slots[index].last_keyframe_request >= 250) {
-                        g_slots[index].last_keyframe_request = GetTickCount64();
-                        ++g_slots[index].keyframe_requests;
+                    if (index >= 0 && GetTickCount64() - g_places[index].last_keyframe_request >= 250) {
+                        g_places[index].last_keyframe_request = GetTickCount64();
+                        ++g_places[index].keyframe_requests;
                         g_slots[index].last_seen = GetTickCount64();
                         send_video_config();  // que llegue ya, no en el próximo envío periódico
                     }
@@ -360,11 +555,24 @@ void server_thread() {
                         g_host_menu_pending = true;
                     }
                     break;
+                case proto::Type::host_rules:
+                    if (auto* m = proto::as<proto::HostRules>(buffer, size);
+                        m && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                        g_host_rules = *m;
+                        g_host_rules_pending = true;
+                    }
+                    break;
                 case proto::Type::host_kick:
+                    // Se expulsa aquí mismo, no cuando el panel lo atienda: con un cuadro de mensaje abierto el
+                    // panel no atiende nada, y al cerrarlo el expulsado sería quien estuviera entonces en ese lugar.
+                    // El DLL lo manda dos veces: la segunda ya no encuentra a nadie.
                     if (auto* m = proto::as<proto::HostKick>(buffer, size);
                         m && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && m->player >= k_first_remote_player &&
-                        m->player < k_first_remote_player + k_remote_players)
-                        g_host_kick = m->player;
+                        m->player < k_first_remote_player + k_remote_players &&
+                        g_slots[m->player - k_first_remote_player].connected) {
+                        log_write("Jugador %d expulsado desde el menú F2 del juego", m->player);
+                        kick_locked(m->player - k_first_remote_player);
+                    }
                     break;
                 default:
                     break;
@@ -384,6 +592,17 @@ void server_thread() {
                 slot.inputs_per_second = slot.inputs;
                 slot.inputs = 0;
             }
+            // Pedidos del menú F2 ignorados por pasar el límite: un aviso por lugar cada 5 s como mucho.
+            for (int i = 0; i < k_remote_players; ++i) {
+                Place& place = g_places[i];
+                if (!place.actions_ignored || now - place.actions_ignored_log < 5000) continue;
+                log_write("Jugador %d: %u pedidos del menú F2 ignorados (más de los que se hacen a mano)",
+                          i + k_first_remote_player, place.actions_ignored);
+                place.actions_ignored = 0;
+                place.actions_ignored_log = now;
+            }
+            // Líneas de conexión omitidas que quedaron sin avisar porque la tanda ya terminó.
+            if (GetTickCount64() - g_join_log_omitted_time >= 3000) log_omitted_joins();
             last_rate = now;
         }
     }
@@ -395,7 +614,10 @@ bool net_server_start() {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     g_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (g_socket == INVALID_SOCKET) return false;
+    if (g_socket == INVALID_SOCKET) {
+        WSACleanup();
+        return false;
+    }
 
     // Sin esto, un ICMP "puerto inalcanzable" (cliente que se cerró) hace fallar el próximo recvfrom.
     BOOL off = FALSE;
@@ -403,6 +625,12 @@ bool net_server_start() {
     WSAIoctl(g_socket, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &returned, nullptr, nullptr);
     DWORD timeout_ms = 100;  // para revisar desconexiones aunque no llegue nada
     setsockopt(g_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    // El puerto es solo de este socket. Sin esto, otro programa de este PC puede abrir el mismo puerto en una de
+    // las direcciones del PC (la de Radmin, 127.0.0.1) y quedarse con los paquetes de los amigos o del juego. Al
+    // cerrar el socket el puerto queda libre enseguida (es UDP): cerrar y volver a abrir el programa sigue andando.
+    BOOL exclusive = TRUE;
+    setsockopt(g_socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+               sizeof(exclusive));
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -412,6 +640,7 @@ bool net_server_start() {
         log_write("No se pudo abrir el puerto UDP %u (error %d)", proto::k_port, WSAGetLastError());
         closesocket(g_socket);
         g_socket = INVALID_SOCKET;
+        WSACleanup();
         return false;
     }
     g_running = true;
@@ -430,11 +659,17 @@ void net_server_stop() {
             if (g_slots[i].connected) send_to(g_slots[i].address, bye);
             release_slot(i, "el host se cerró");
         }
+        log_omitted_joins();
     }
     g_running = false;
     if (g_thread.joinable()) g_thread.join();
-    closesocket(g_socket);
-    g_socket = INVALID_SOCKET;
+    {
+        // Con los dos candados nadie está usando el socket en otro hilo (el de audio puede seguir vivo), y quien
+        // llegue después lo encuentra ya cerrado.
+        std::scoped_lock lock(g_mutex, g_send_mutex);
+        closesocket(g_socket);
+        g_socket = INVALID_SOCKET;
+    }
     WSACleanup();
 }
 
@@ -464,6 +699,10 @@ void net_server_send_audio(const uint8_t* packet, size_t size) {
         for (const Slot& slot : g_slots)
             if (slot.connected) targets[count++] = slot.address;
     }
+    // Lo llama el hilo de audio: sin g_mutex, para no frenar al servidor, pero net_server_stop no puede cerrar el
+    // socket en medio del envío (ver g_send_mutex).
+    std::lock_guard lock(g_send_mutex);
+    if (g_socket == INVALID_SOCKET) return;
     for (int i = 0; i < count; ++i)
         sendto(g_socket, reinterpret_cast<const char*>(packet), int(size), 0,
                reinterpret_cast<const sockaddr*>(&targets[i]), sizeof(targets[i]));
@@ -487,6 +726,8 @@ bool net_server_video_status(proto::VideoStatus& status) {
 
 void net_server_set_host_options(const HostOptions& options) {
     std::lock_guard lock(g_mutex);
+    if (options.friends_teleport != g_host_options.friends_teleport)
+        log_write("Teletransporte de los amigos: %s", options.friends_teleport ? "permitido" : "apagado");
     g_host_options = options;
     g_host_options.host_name[sizeof(g_host_options.host_name) - 1] = '\0';
 }
@@ -499,20 +740,15 @@ bool net_server_take_host_menu(proto::HostMenu& menu) {
     return true;
 }
 
-int net_server_take_host_kick() {
+bool net_server_take_host_rules(proto::HostRules& rules) {
     std::lock_guard lock(g_mutex);
-    int player = g_host_kick;
-    g_host_kick = 0;
-    return player;
+    if (!g_host_rules_pending) return false;
+    g_host_rules_pending = false;
+    rules = g_host_rules;
+    return true;
 }
 
 void net_server_kick(int player) {
-    int index = player - k_first_remote_player;
-    if (index < 0 || index >= k_remote_players) return;
     std::lock_guard lock(g_mutex);
-    if (!g_slots[index].connected) return;
-    proto::Kicked kicked;
-    send_to(g_slots[index].address, kicked);
-    block(g_slots[index].address);
-    release_slot(index, "expulsado por el host");
+    kick_locked(player - k_first_remote_player);
 }

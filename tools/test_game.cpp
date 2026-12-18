@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -66,7 +67,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     ID3D11DeviceContext1* context1 = nullptr;
     context->QueryInterface(IID_PPV_ARGS(&context1));
 
-    if (command_line && *command_line) LoadLibraryW(command_line);  // el mod, como VERSION.dll en MCC
+    std::wstring mod = command_line ? command_line : L"";
+    std::erase(mod, L'"');  // una ruta con espacios viene entre comillas, y LoadLibraryW no las acepta
+    if (!mod.empty()) LoadLibraryW(mod.c_str());  // el mod, como VERSION.dll en MCC
 
     // COOPEVOLVED_TONE=1: un tono de 440 Hz casi inaudible (-60 dB) para probar la captura de audio.
     static std::vector<uint8_t> wav;

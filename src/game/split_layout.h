@@ -16,7 +16,13 @@ struct ViewRect {
 inline int split_player_count() {
     HMODULE halo1 = GetModuleHandleW(L"halo1.dll");
     if (!halo1) return 4;
-    int16_t count = *reinterpret_cast<const volatile int16_t*>(reinterpret_cast<uintptr_t>(halo1) + 0x1B7B910);
+    // Con ReadProcessMemory y no directo: MCC descarga y vuelve a cargar halo1.dll en cada misión, y si lo hacía justo
+    // entre GetModuleHandleW y la lectura el juego se cerraba.
+    const void* address = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(halo1) + 0x1B7B910);
+    int16_t count = 0;
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), address, &count, sizeof(count), &read) || read != sizeof(count))
+        return 4;
     return count >= 1 && count <= 4 ? count : 4;
 }
 

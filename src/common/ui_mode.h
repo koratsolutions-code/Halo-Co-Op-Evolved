@@ -19,7 +19,9 @@ inline float ui_mode_tabs_width() {
 }
 
 // is_host: el modo en el que está esta ventana. Devuelve true si cambió el idioma (*lang ya tiene el nuevo).
-inline bool ui_mode_tabs(bool is_host, Lang* lang) {
+// may_leave (opcional, solo lo usa el host): se llama al elegir UNIRSE; si devuelve false, no se cambia de modo
+// (el host pregunta antes de cerrar una partida con MCC abierto).
+inline bool ui_mode_tabs(bool is_host, Lang* lang, bool (*may_leave)() = nullptr) {
     const float y = ImGui::GetCursorPosY();  // todas a la misma altura
     auto next = [y](float gap) {
         ImGui::SameLine(0, gap);
@@ -28,7 +30,7 @@ inline bool ui_mode_tabs(bool is_host, Lang* lang) {
     if (ui_halo_tab("mode_host", T("HOST A GAME", "CREAR PARTIDA"), ImVec2(k_mode_tab_w, k_tab_h), is_host) && !is_host) app_request_mode(true);
     bool hovered = ImGui::IsItemHovered();
     next(k_tab_gap);
-    if (ui_halo_tab("mode_join", T("JOIN A GAME", "UNIRSE"), ImVec2(k_mode_tab_w, k_tab_h), !is_host) && is_host) app_request_mode(false);
+    if (ui_halo_tab("mode_join", T("JOIN A GAME", "UNIRSE"), ImVec2(k_mode_tab_w, k_tab_h), !is_host) && is_host && (!may_leave || may_leave())) app_request_mode(false);
     if (hovered || ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", T("Host a game: you are player 1 and Halo runs on this PC.\n"
                                   "Join a game: you are player 2, 3 or 4 on a friend's game (you do not need Halo).",

@@ -125,6 +125,22 @@ void extra_vehicles_game_tick(uintptr_t halo1, int players) {
         m.jeep = name_index(halo1, map, "jeep");
         if (m.jeep >= 0) log_write("Vehículos: Halo, Warthog de la misión = nombre %d", m.jeep);
     }
+    // Halo: si el Warthog que ya se dio por soltado está en la nave, se espera de nuevo a que la deje. Pasa al volver a
+    // un checkpoint guardado con el Warthog todavía en la nave: vuelve el mismo (mismo handle) y su copia ya no existe;
+    // sin esto no se hacía otra, o se hacía con él en la nave, en cualquier lado. También pasa siempre un momento
+    // después del aviso del guion, que solo empieza a soltarlo: los 3 s se cuentan entonces desde que de verdad queda
+    // suelto. Va antes de mirar si ya se soltó y antes de hacer la copia.
+    if (m.jeep >= 0 && m.jeep_source != k_none) {
+        uint32_t jeep = named_object(halo1, m.jeep), parent = k_none;
+        uintptr_t object = jeep == m.jeep_source ? halo1_object(jeep) : 0;
+        if (object && safe_read(object + 0xD8, &parent, sizeof(parent)) && parent != k_none) {
+            m.jeep_source = k_none;
+            m.jeep_dropped_at = 0;
+            m.jeep_done = false;
+            m.jeep_carried = jeep;
+            log_write("Vehículos: Halo, el Warthog sigue (o está otra vez) en la nave: se espera a que la deje");
+        }
+    }
     // Halo: el Warthog viaja en la nave ("cargo": su vehículo padre en +0xD8) y el guion lo suelta. Además del aviso del
     // guion (extra_vehicles_on_script_exit) se mira aquí: cuando estaba en la nave y deja de estarlo, ya se soltó.
     if (m.jeep >= 0 && !m.jeep_dropped_at) {

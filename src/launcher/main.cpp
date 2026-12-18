@@ -7,6 +7,7 @@
 #include "net_server.h"
 #include "pads.h"
 
+#include "../common/ini_utf16.h"
 #include "../common/lang.h"
 #include "../common/ui_armor_color.h"
 #include "../common/ui_halo.h"
@@ -53,6 +54,7 @@ struct HostSettings {
     bool hide_subtitles = false;  // los subtítulos de MCC cruzan toda la pantalla dividida: los amigos los ven cortados
     bool copy_subtitles = true;   // la línea de subtítulos se copia en la parte de cada jugador
     bool p1_subtitles = true;     // esa copia también en la parte del jugador 1 (se ve con F6); solo en el menú F2
+    bool friends_teleport = false;  // los amigos pueden usar "Ir junto a" en su menú F2 (el host siempre puede)
 };
 HostSettings g_settings;
 
@@ -74,6 +76,8 @@ void settings_load() {
     wchar_t name[proto::k_nickname_size] = {};
     GetPrivateProfileStringW(L"host", L"nickname", L"", name, proto::k_nickname_size, ini.c_str());
     WideCharToMultiByte(CP_UTF8, 0, name, -1, g_settings.nickname, sizeof(g_settings.nickname), nullptr, nullptr);
+    // Un nombre editado a mano en el .ini que no entra deja el búfer lleno y sin el '\0' final.
+    g_settings.nickname[sizeof(g_settings.nickname) - 1] = '\0';
     g_settings.name_tags = GetPrivateProfileIntW(L"host", L"name_tags", 1, ini.c_str()) != 0;
     g_settings.fov = GetPrivateProfileIntW(L"host", L"fov", 70, ini.c_str());
     if (g_settings.fov < 40 || g_settings.fov > 150) g_settings.fov = 70;
@@ -95,11 +99,14 @@ void settings_load() {
     g_settings.hide_subtitles = GetPrivateProfileIntW(L"host", L"hide_subtitles", 0, ini.c_str()) != 0;
     g_settings.copy_subtitles = GetPrivateProfileIntW(L"host", L"copy_subtitles", 1, ini.c_str()) != 0;
     g_settings.p1_subtitles = GetPrivateProfileIntW(L"host", L"p1_subtitles", 1, ini.c_str()) != 0;
+    g_settings.friends_teleport = GetPrivateProfileIntW(L"host", L"friends_teleport", 0, ini.c_str()) != 0;
     g_lang = g_settings.lang;
 }
 
 void settings_save() {
     std::wstring ini = ini_path();
+    // Antes de escribir: en un .ini sin la marca de UTF-16, un nombre con letras de otro alfabeto se guarda como "?".
+    ini_make_utf16(ini);
     wchar_t name[proto::k_nickname_size] = {};
     MultiByteToWideChar(CP_UTF8, 0, g_settings.nickname, -1, name, proto::k_nickname_size);
     WritePrivateProfileStringW(L"host", L"lang", g_settings.lang == Lang::es ? L"1" : L"0", ini.c_str());
@@ -117,6 +124,7 @@ void settings_save() {
     WritePrivateProfileStringW(L"host", L"hide_subtitles", g_settings.hide_subtitles ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"host", L"copy_subtitles", g_settings.copy_subtitles ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"host", L"p1_subtitles", g_settings.p1_subtitles ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"host", L"friends_teleport", g_settings.friends_teleport ? L"1" : L"0", ini.c_str());
 }
 
 void apply_host_options() {
@@ -131,25 +139,27 @@ void apply_host_options() {
     options.hide_subtitles = g_settings.hide_subtitles;
     options.copy_subtitles = g_settings.copy_subtitles;
     options.p1_subtitles = g_settings.p1_subtitles;
+    options.friends_teleport = g_settings.friends_teleport;
     options.lang = g_settings.lang == Lang::es ? 1 : 0;
     net_server_set_host_options(options);
 }
 
 // Cambios hechos en el menú F2 dentro del juego: se guardan como si se hubieran hecho en el panel.
 void apply_host_menu() {
-    if (int player = net_server_take_host_kick()) {
-        log_write("Jugador %d expulsado desde el menú F2 del juego", player);
-        net_server_kick(player);  // puede volver a conectarse en un minuto
-    }
     proto::HostMenu menu;
-    if (!net_server_take_host_menu(menu)) return;
-    g_settings.armor_color = armor_sanitize(menu.armor_color);
-    g_settings.skin = menu.skin < k_skin_count ? menu.skin : 0;
-    g_settings.p1_subtitles = menu.p1_subtitles != 0;
-    g_settings.name_tags = menu.name_tags != 0;
-    g_settings.full_cinematics = menu.full_cinematics != 0;
-    g_settings.hide_subtitles = menu.hide_subtitles != 0;
-    g_settings.copy_subtitles = menu.copy_subtitles != 0;
+    proto::HostRules rules;
+    bool menu_changed = net_server_take_host_menu(menu), rules_changed = net_server_take_host_rules(rules);
+    if (!menu_changed && !rules_changed) return;
+    if (menu_changed) {
+        g_settings.armor_color = armor_sanitize(menu.armor_color);
+        g_settings.skin = menu.skin < k_skin_count ? menu.skin : 0;
+        g_settings.p1_subtitles = menu.p1_subtitles != 0;
+        g_settings.name_tags = menu.name_tags != 0;
+        g_settings.full_cinematics = menu.full_cinematics != 0;
+        g_settings.hide_subtitles = menu.hide_subtitles != 0;
+        g_settings.copy_subtitles = menu.copy_subtitles != 0;
+    }
+    if (rules_changed) g_settings.friends_teleport = rules.friends_teleport != 0;
     apply_host_options();
     settings_save();
 }
@@ -272,12 +282,32 @@ IDXGISwapChain* g_swap_chain = nullptr;
 ID3D11RenderTargetView* g_target = nullptr;
 HWND g_window = nullptr;
 ImFont* g_big_font = nullptr;
+constexpr UINT_PTR k_menu_timer = 1;  // temporizador de la ventana: ver WM_TIMER en window_proc
 
+// Si no se puede (el dispositivo de video se perdió), g_target queda en nullptr y no se dibuja.
 void create_target() {
     ID3D11Texture2D* back = nullptr;
-    g_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back));
+    if (!g_device || !g_swap_chain || FAILED(g_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return;
     g_device->CreateRenderTargetView(back, nullptr, &g_target);
     back->Release();
+}
+
+// Suelta todo lo de Direct3D y deja los punteros en nullptr: WM_SIZE y run_panel los revisan antes de usarlos.
+void release_device() {
+    // Direct3D destruye con retraso lo que se suelta, y el swap chain es FLIP_DISCARD: mientras el viejo siga vivo,
+    // crear otro para la misma ventana puede fallar con E_ACCESSDENIED. ClearState y Flush lo destruyen ya.
+    if (g_context) g_context->ClearState();
+    if (g_target) g_target->Release();
+    g_target = nullptr;
+    if (g_swap_chain) g_swap_chain->Release();
+    g_swap_chain = nullptr;
+    if (g_context) {
+        g_context->Flush();
+        g_context->Release();
+    }
+    g_context = nullptr;
+    if (g_device) g_device->Release();
+    g_device = nullptr;
 }
 
 bool create_device(HWND hwnd) {
@@ -295,14 +325,54 @@ bool create_device(HWND hwnd) {
     if (FAILED(hr))  // sin GPU utilizable: render por software
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
                                            &desc, &g_swap_chain, &g_device, nullptr, &g_context);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        release_device();  // por si quedó algo a medio crear
+        return false;
+    }
     create_target();
+    return true;
+}
+
+// El dispositivo de video dejó de servir: el controlador se reinició o se actualizó, o se quitó la GPU. Antes el
+// panel quedaba muerto hasta reiniciar el programa. Se suelta todo lo que dependía de él (también lo de ImGui y las
+// imágenes de la interfaz) y run_panel crea otro.
+void lose_device() {
+    log_write("Panel: se perdió el dispositivo de video (0x%08lX)",
+              static_cast<unsigned long>(g_device->GetDeviceRemovedReason()));
+    ui_halo_release();
+    ImGui_ImplDX11_Shutdown();
+    release_device();
+}
+
+// Vuelve a crear el dispositivo y lo que depende de él. false: todavía no se puede (run_panel reintenta).
+bool restore_device() {
+    if (!create_device(g_window)) return false;
+    ImGui_ImplDX11_Init(g_device, g_context);  // la textura de las fuentes la rehace solo en el próximo cuadro
+    ui_halo_init(g_device);
+    // Lo que se pulsó sobre el panel mientras no se dibujaba no se ejecuta ahora todo junto.
+    ImGuiIO& io = ImGui::GetIO();
+    io.ClearEventsQueue();
+    io.ClearInputKeys();
+    io.ClearInputMouse();
+    log_write("Panel: dispositivo de video creado de nuevo");
     return true;
 }
 
 // Punto de color + texto, para los estados.
 void status_dot(const ImVec4& color, const char* text) {
     ui_halo_status(color, text);
+}
+
+// Cerrar el host (o pasarlo a "Unirse") desconecta a los amigos: con MCC abierto se pregunta antes. La segunda
+// ventana de host (g_inactive) no atiende a nadie, así que no pregunta.
+bool confirm_close() {
+    if (g_inactive || !find_mcc_pid()) return true;
+    return MessageBoxW(g_window,
+                       T(L"MCC is still open. If you close Co Op Evolved, players 2, 3 and 4 disconnect and lose "
+                         L"their controllers.\n\nClose anyway?",
+                         L"MCC sigue abierto. Si cierras Co Op Evolved, los jugadores 2, 3 y 4 se desconectan y "
+                         L"pierden sus mandos.\n\n¿Cerrar de todas formas?"),
+                       k_title, MB_YESNO | MB_ICONWARNING) == IDYES;
 }
 
 void draw_header() {
@@ -312,7 +382,7 @@ void draw_header() {
     // Modo (crear partida / unirse) e idioma, arriba a la derecha.
     ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ui_mode_tabs_width());
     ImGui::SetCursorPosY(y);
-    if (ui_mode_tabs(true, &g_settings.lang)) {
+    if (ui_mode_tabs(true, &g_settings.lang, confirm_close)) {
         settings_save();
         apply_host_options();  // el menú F2 dentro del juego usa el mismo idioma
     }
@@ -619,7 +689,7 @@ void draw_player_card(int player, float width, float height) {
     const PlayerInfo& info = g_status.players[index];
     ImGui::SameLine();
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8);
-    ImGui::TextColored(k_muted, T("·  Controller %d", "·  Controller %d"), pads_slot(player) + 1);
+    ImGui::TextColored(k_muted, T("·  Controller %d", "·  Mando %d"), pads_slot(player) + 1);
 
     if (info.connected) {
         status_dot(k_green, info.nickname[0] ? info.nickname : T("(no name)", "(sin nombre)"));
@@ -647,10 +717,8 @@ void draw_player_card(int player, float width, float height) {
         }
         if (player > count)
             ImGui::TextColored(k_orange, "%s",
-                               T("Joined mid-mission: watching the whole screen. To let them in, go back to the MCC "
-                                 "menu and start the mission again (restarting from the pause menu is not enough).",
-                                 "Entró con la misión empezada: ve la pantalla entera. Para que entre, vuelve al menú "
-                                 "de MCC y empieza la misión otra vez (reiniciar desde la pausa no basta)."));
+                               T("Joined mid-mission: watching. To let them in: F2 > Reload Mission in the game.",
+                                 "Entró con la misión empezada: mira. Para que entre: F2 > Recargar misión en el juego."));
     } else {
         status_dot(k_muted, T("Free", "Libre"));
         ImGui::TextColored(k_muted, "%s", T("Waiting for a friend to connect", "Esperando que se conecte un amigo"));
@@ -703,11 +771,30 @@ void draw_panel() {
     draw_connection_card();
     draw_name_tags_card();
 
-    // Jugadores y controles de prueba (mover a un jugador, expulsar).
+    // Jugadores y controles de prueba (mover a un jugador, expulsar). A la derecha, en la misma línea, la casilla del
+    // teletransporte: con una fila propia en "opciones" empujaba los botones de J3 y J4 fuera de la ventana.
+    const char* teleport_label = T("Friends can teleport", "Los amigos pueden teletransportarse");
+    const char* players_label = T("Players and test controls", "Jugadores y controles de prueba");
+    float teleport_w = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(teleport_label).x;
+    float title_y = ImGui::GetCursorPosY();
     ui_halo_text("admin_panel", 28, k_cyan);
     ImGui::SameLine(0, 14);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
-    ImGui::TextColored(k_muted, "%s", T("Players and test controls", "Jugadores y controles de prueba"));
+    if (ImGui::GetContentRegionAvail().x > ImGui::CalcTextSize(players_label).x + 24 + teleport_w) {
+        ImGui::SetCursorPosY(title_y + 6);
+        ImGui::TextColored(k_muted, "%s", players_label);
+        ImGui::SameLine(0, 24);
+    }
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - teleport_w),
+                               title_y));
+    if (ImGui::Checkbox(teleport_label, &g_settings.friends_teleport)) {
+        apply_host_options();
+        settings_save();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("On: your friends can use \"Go to P1-P4\" in their F2 menu. Off: only you can.\n"
+                                  "You can always go to a friend or bring one to you from your F2 menu in the game.",
+                                  "Activado: tus amigos pueden usar \"Ir junto a P1-P4\" en su menú F2. Apagado: solo tú.\n"
+                                  "Tú siempre puedes ir junto a un amigo o traerlo, desde tu menú F2 en el juego."));
     // Jugadores en cuadrícula 2x2, como la pantalla dividida, ocupando el alto que queda (como mínimo el que
     // necesita la tarjeta del jugador 1: título y tres casillas).
     const ImGuiStyle& style = ImGui::GetStyle();
@@ -731,12 +818,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam)) return true;
     switch (msg) {
     case WM_SIZE:
-        if (g_device && wparam != SIZE_MINIMIZED) {
+        if (g_device && g_swap_chain && wparam != SIZE_MINIMIZED) {
             if (g_target) g_target->Release();
             g_target = nullptr;
             g_swap_chain->ResizeBuffers(0, LOWORD(lparam), HIWORD(lparam), DXGI_FORMAT_UNKNOWN, 0);
-            create_target();
+            create_target();  // si el dispositivo se perdió no crea nada: run_panel lo nota y lo rehace
         }
+        return 0;
+    case WM_TIMER:
+        // Con un cuadro de mensaje abierto (el de cerrar, los de instalar y quitar el mod) el bucle de run_panel no
+        // corre, pero este temporizador sí: lo que el host cambia en el menú F2 del juego se aplica igual.
+        if (wparam == k_menu_timer) apply_host_menu();
         return 0;
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
@@ -747,13 +839,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if ((wparam & 0xfff0) == SC_KEYMENU) return 0;  // Alt no abre el menú de la ventana
         break;
     case WM_CLOSE:
-        if (find_mcc_pid() &&
-            MessageBoxW(hwnd, T(L"MCC is still open. If you close Co Op Evolved, players 2, 3 and 4 disconnect and "
-                                L"lose their controllers.\n\nClose anyway?",
-                                L"MCC sigue abierto. Si cierras Co Op Evolved, los jugadores 2, 3 y 4 se "
-                                L"desconectan y pierden sus mandos.\n\n¿Cerrar de todas formas?"),
-                        k_title, MB_YESNO | MB_ICONWARNING) != IDYES)
-            return 0;
+        if (!confirm_close()) return 0;
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -787,8 +873,10 @@ bool run_panel(HINSTANCE instance) {
     ImGui_ImplWin32_Init(g_window);
     ImGui_ImplDX11_Init(g_device, g_context);
     ui_halo_init(g_device);
+    SetTimer(g_window, k_menu_timer, 250, nullptr);
 
     bool running = true;
+    ULONGLONG device_tried = 0;  // último intento de volver a crear el dispositivo de video
     while (running) {
         // Con el panel en primer plano ~30 cuadros/s; si no, pocos (el host está jugando en otra ventana).
         bool foreground = GetForegroundWindow() == g_window;
@@ -803,25 +891,40 @@ bool run_panel(HINSTANCE instance) {
         apply_host_menu();  // también con el panel minimizado
         if (IsIconic(g_window)) continue;
 
+        // Sin dispositivo de video (ver lose_device) no se dibuja nada y se intenta crear otro una vez por segundo.
+        // La red, el audio, los mandos y el menú F2 no dependen del panel: siguen andando.
+        if (!g_device) {
+            ULONGLONG now = GetTickCount64();
+            if (now - device_tried < 1000) continue;
+            device_tried = now;
+            if (!restore_device()) continue;
+        }
+        if (g_device->GetDeviceRemovedReason() != S_OK) {
+            lose_device();
+            continue;
+        }
+        if (!g_target) create_target();  // WM_SIZE no pudo crearla
+        if (!g_target) continue;
+
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         draw_panel();
         ImGui::Render();
+        if (!g_target) continue;  // WM_SIZE dentro de draw_panel (con un cuadro de mensaje abierto) no pudo crearla
         g_context->OMSetRenderTargets(1, &g_target, nullptr);
         g_context->ClearRenderTargetView(g_target, k_background);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_swap_chain->Present(0, 0);
+        HRESULT presented = g_swap_chain->Present(0, 0);
+        if (presented == DXGI_ERROR_DEVICE_REMOVED || presented == DXGI_ERROR_DEVICE_RESET) lose_device();
     }
+    KillTimer(g_window, k_menu_timer);
 
     ui_halo_release();
-    ImGui_ImplDX11_Shutdown();
+    if (g_device) ImGui_ImplDX11_Shutdown();  // sin dispositivo ya lo cerró lose_device
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
-    if (g_target) g_target->Release();
-    g_swap_chain->Release();
-    g_context->Release();
-    g_device->Release();
+    release_device();
     return true;
 }
 
@@ -894,6 +997,7 @@ int host_main(HINSTANCE instance) {
         [](const uint8_t* packet, size_t size) { net_server_send_audio(packet, size); });
 
     run_panel(instance);
+    settings_save();  // el apodo se guarda al salir del cuadro de texto: cerrar la ventana antes lo perdía
     audio_capture_stop();
     net_server_stop();
     log_write("Co Op Evolved Host cerrado");

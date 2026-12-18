@@ -25,6 +25,9 @@ public:
     ~Encoder();
     bool open(ID3D11Device* game_device, const Settings& settings, Output output);
     const Settings& settings() const { return m_settings; }
+    // El dispositivo del juego con el que se abrió: si el juego crea otro, este codificador ya no sirve (sus texturas
+    // compartidas son del anterior) y hay que abrir uno nuevo.
+    ID3D11Device* game_device() const { return m_game_device; }
 
     // Hilo de render del juego. Copia `box` de `source` y lo encola. Si el codificador va atrasado,
     // descarta el fotograma (mejor saltar uno que acumular retraso) y devuelve false.
@@ -45,6 +48,7 @@ private:
 
     Settings m_settings;
     Output m_output;
+    ID3D11Device* m_game_device = nullptr;  // el del juego (con referencia: así su dirección no se repite en otro)
     ID3D11Device* m_device = nullptr;  // propio
     ID3D11DeviceContext* m_context = nullptr;
     ID3D11Fence* m_game_fence = nullptr;
@@ -67,4 +71,7 @@ private:
     bool m_stop = false;
     bool m_has_job = false;
     Job m_job{};
+    // Solo del hilo del codificador: el próximo fotograma tiene que ser completo, porque el anterior era uno completo
+    // pedido que no llegó a salir, o salió del codificador y no se pudo mandar.
+    bool m_keyframe_lost = false;
 };

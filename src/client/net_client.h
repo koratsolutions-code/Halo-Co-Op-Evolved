@@ -20,11 +20,14 @@ struct NetStatus {
     unsigned video_fps = 0;        // fotogramas completos recibidos por segundo
     unsigned video_kbps = 0;
     unsigned frames_lost = 0;      // total desde que se conectó
+    bool video_stopped = false;    // llegaba video y hace más de 3 s que no llega (MCC del host cerrado o cargando)
+    bool video_blocked = false;    // llega el sonido del host pero nunca llegó video: ¿lo frena el firewall de este PC?
     bool host_aim_ready = false;   // el host puede mover la cámara directo (mira directa con mouse)
     bool direct_aim = false;       // la mira directa está en uso ahora
     uint16_t skins_available = 0;  // bit i: la skin i está en la misión del host (0: no se sabe)
     bool watching = false;         // entró con la misión empezada: mira la pantalla entera hasta la próxima
     bool host_subtitles = true;    // false: el host ocultó los subtítulos (la casilla del cliente no sirve)
+    bool can_teleport = false;     // el host permite "Ir junto a" (apagado hasta que el host lo diga)
 };
 
 struct VideoFrame {
@@ -43,3 +46,6 @@ NetStatus net_status();
 HANDLE net_frame_event();                         // se activa cuando hay fotogramas nuevos
 void net_take_frames(std::vector<VideoFrame>& out);
 void net_request_keyframe();                      // el decodificador falló: pedir un fotograma completo
+// Menú F2: suicidarse (target sin uso) o ir junto al jugador target (1..4). Un host anterior lo ignora,
+// y "ir junto a" también si el host no lo permite.
+void net_player_action(proto::Action action, int target = 0);

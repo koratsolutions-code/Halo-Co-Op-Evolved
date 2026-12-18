@@ -6,6 +6,7 @@
 
 #include "blit.h"
 #include "cinematic.h"
+#include "halo1_players.h"
 #include "split_layout.h"
 
 #include <cmath>
@@ -16,8 +17,9 @@ bool g_enabled = false;
 bool g_f6_down = false;
 int g_panel_value = -1;  // última casilla del panel que vimos (-1: todavía ninguna)
 
-Blitter g_blitter;
-OwnTexture g_copy;  // copia del cuadrante 1: el back buffer no se puede leer y escribir en el mismo dibujo
+// Sin destructor al cerrarse MCC (ver cinematic.cpp).
+Blitter& g_blitter = *new Blitter;
+OwnTexture& g_copy = *new OwnTexture;  // copia del cuadrante 1: el back buffer no se puede leer y escribir en el mismo dibujo
 
 // F6 solo cuenta con el juego en primer plano (no al escribir en otra ventana).
 bool f6_pressed() {
@@ -54,6 +56,10 @@ void p1_view_on_frame(IDXGISwapChain* swap_chain) {
     }
     if (!g_enabled) return;
     if (cinematic_now()) return;  // las cinemáticas ocupan toda la pantalla: se ven tal cual
+    // Sin misión (menús de MCC, pantallas de carga) no hay pantalla dividida: ampliar "la parte del jugador 1" dejaba
+    // al host viendo solo un cuarto del menú. Solo dentro de MCC: el juego de prueba no tiene halo1.dll.
+    static const bool running_in_mcc = GetModuleHandleW(L"MCC-Win64-Shipping.exe") != nullptr;
+    if (running_in_mcc && !halo1_mission_loaded()) return;
 
     ID3D11Texture2D* back_buffer = nullptr;
     if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) return;

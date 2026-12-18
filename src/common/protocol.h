@@ -39,6 +39,18 @@ enum class Type : uint8_t {
     pads = 16,             // launcher -> DLL (local): mandos de J2-J4
     host_menu = 17,        // DLL -> launcher (local): el host cambió algo en su menú F2 dentro del juego
     host_kick = 18,        // DLL -> launcher (local): el host expulsa a un jugador desde el menú F2
+    // cliente -> host y launcher -> DLL (local): suicidarse o ir junto a otro jugador (menú F2). Un host o un
+    // cliente de una versión anterior ignora este tipo: por eso no cambia k_version.
+    player_action = 19,
+    // host -> cliente (con cada pong), launcher -> DLL y DLL -> launcher (local): lo que el host les permite a los
+    // amigos. Tipo aparte para no agrandar Pong, VideoConfig ni HostMenu: las versiones anteriores lo ignoran.
+    host_rules = 20,
+};
+
+enum class Action : uint8_t {
+    suicide = 1,   // el personaje del jugador muere (como unit_kill de los guiones)
+    teleport = 2,  // el jugador aparece junto a target
+    reappear = 3,  // el jugador vuelve a entrar en el mapa (si quedó fuera: invisible y sin recibir daño)
 };
 
 // Audio: 48 kHz estéreo, paquetes de 10 ms (480 muestras por canal) comprimidos con Opus.
@@ -56,6 +68,7 @@ enum class Reason : uint8_t {
     bad_player = 3,   // jugador fuera de 2..4
     kicked = 4,
     host_closed = 5,
+    too_many = 6,     // demasiadas conexiones seguidas desde el mismo PC (las versiones viejas muestran el texto general)
 };
 
 enum class VideoError : uint8_t {
@@ -200,6 +213,23 @@ struct HostMenu {
 struct HostKick {
     Header header{k_magic, Type::host_kick};
     uint8_t player = 0;  // 2..4
+};
+
+// Menú F2: el cliente lo manda dos veces con el mismo id (UDP); el host lo pasa al DLL una sola vez, con player
+// puesto por él según quién lo mandó (lo que diga el cliente en player no cuenta).
+struct PlayerAction {
+    Header header{k_magic, Type::player_action};
+    uint32_t id = 0;      // creciente por cliente: el host descarta las repeticiones
+    uint8_t player = 0;   // 1..4 (solo launcher -> DLL)
+    Action action = Action::suicide;
+    uint8_t target = 0;   // teleport: jugador 1..4 al que ir
+};
+
+// Lo que el host les permite a los amigos (panel y menú F2 del host). Quien lo hace cumplir es el launcher: el cliente
+// solo lo usa para apagar sus botones.
+struct HostRules {
+    Header header{k_magic, Type::host_rules};
+    uint8_t friends_teleport = 0;  // 1: los amigos pueden usar "Ir junto a". El host siempre puede.
 };
 
 // El launcher lo manda al DLL apenas llega movimiento de un cliente: radianes a sumar a la cámara.

@@ -48,6 +48,8 @@ Encoder::~Encoder() {
 bool Encoder::open(ID3D11Device* game_device, const Settings& settings, Output output) {
     m_settings = settings;
     m_output = std::move(output);
+    m_game_device = game_device;
+    m_game_device->AddRef();
     NV_ENC_BUFFER_FORMAT nv_format = buffer_format(settings.format);
     if (nv_format == NV_ENC_BUFFER_FORMAT_UNDEFINED) {
         log_write("Formato de pantalla del juego no soportado: %d", int(settings.format));
@@ -235,17 +237,27 @@ void Encoder::encode_thread() {
             job = m_job;
             m_has_job = false;
         }
-        // Esperar a que la GPU termine de copiar el cuadrante.
+        const bool force_keyframe = job.force_keyframe || m_keyframe_lost;
+        // Esperar a que la GPU termine de copiar el cuadrante, como mucho 200 ms. Decide el valor de la fence y no el
+        // evento: el evento es uno solo para todos los fotogramas, y el aviso de uno que venció puede llegar tarde y
+        // despertar la espera del siguiente antes de que su copia termine (se codificaba una imagen a medio copiar).
         m_encoder_fence->SetEventOnCompletion(job.fence_value, m_fence_event);
-        if (WaitForSingleObject(m_fence_event, 200) != WAIT_OBJECT_0) {
-            std::lock_guard lock(m_mutex);
-            m_busy[job.slot] = false;
-            continue;
+        bool copied = false;
+        for (const ULONGLONG deadline = GetTickCount64() + 200;;) {
+            if (m_encoder_fence->GetCompletedValue() >= job.fence_value) {  // UINT64_MAX si se perdió el dispositivo
+                copied = true;
+                break;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            // (Si la espera misma falla, que el bucle no gire sin pausa hasta el plazo.)
+            if (WaitForSingleObject(m_fence_event, DWORD(deadline - now)) == WAIT_FAILED) Sleep(1);
         }
 
+        bool encoded = false, sent = false;
         NV_ENC_MAP_INPUT_RESOURCE map{NV_ENC_MAP_INPUT_RESOURCE_VER};
         map.registeredResource = m_registered[job.slot];
-        if (fn.nvEncMapInputResource(m_session, &map) == NV_ENC_SUCCESS) {
+        if (copied && fn.nvEncMapInputResource(m_session, &map) == NV_ENC_SUCCESS) {
             NV_ENC_PIC_PARAMS pic{NV_ENC_PIC_PARAMS_VER};
             pic.inputBuffer = map.mappedResource;
             pic.bufferFmt = map.mappedBufferFmt;
@@ -253,19 +265,25 @@ void Encoder::encode_thread() {
             pic.inputHeight = m_settings.height;
             pic.outputBitstream = m_bitstream;
             pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-            if (job.force_keyframe) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+            if (force_keyframe) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
             if (fn.nvEncEncodePicture(m_session, &pic) == NV_ENC_SUCCESS) {
+                encoded = true;
                 NV_ENC_LOCK_BITSTREAM lock_bs{NV_ENC_LOCK_BITSTREAM_VER};
                 lock_bs.outputBitstream = m_bitstream;
                 if (fn.nvEncLockBitstream(m_session, &lock_bs) == NV_ENC_SUCCESS) {
                     bool keyframe = lock_bs.pictureType == NV_ENC_PIC_TYPE_IDR || lock_bs.pictureType == NV_ENC_PIC_TYPE_I;
                     m_output(static_cast<const uint8_t*>(lock_bs.bitstreamBufferPtr), lock_bs.bitstreamSizeInBytes,
                              keyframe, job.capture_us);
+                    sent = true;
                     fn.nvEncUnlockBitstream(m_session, m_bitstream);
                 }
             }
             fn.nvEncUnmapInputResource(m_session, map.mappedResource);
         }
+        // Quien pidió el fotograma completo ya lo dio por hecho (submit devolvió true): si no salió, se hace con el
+        // siguiente en vez de esperar a que el cliente lo vuelva a pedir. Lo mismo si el codificador lo hizo y no se
+        // pudo leer: los siguientes dependerían de uno que el cliente no tiene.
+        m_keyframe_lost = !sent && (force_keyframe || encoded);
         std::lock_guard lock(m_mutex);
         m_busy[job.slot] = false;
     }
@@ -303,4 +321,5 @@ void Encoder::close() {
     m_fence_event = nullptr;
     release(m_context);
     release(m_device);
+    release(m_game_device);
 }

@@ -10,7 +10,7 @@ propia pantalla completa, por Radmin VPN. Un solo programa para todos:
   VERSION.dll     -> el mod dentro del juego. Solo lo necesita el host: CoOpEvolved.exe lo
                      copia solo a la carpeta del juego.
 
-El programa viene en inglés. Para usarlo en español elige "Español" arriba a la derecha (se
+El programa viene en inglés. Para usarlo en español presiona "ES" arriba a la derecha (se
 guarda). No hay que instalar nada más (los 4 jugadores vienen integrados, sin drivers extra).
 
 HOST (jugador 1)
@@ -35,14 +35,18 @@ Necesitas: MCC 1.3528 en Steam, una GPU NVIDIA, Radmin VPN y unos 10 Mbps de sub
   poner (abrir Co Op Evolved como host también lo instala solo).
 
   F2 en el juego (o mantén View del mando 1 s): menú sobre el juego con tu color de
-  armadura, skin, F6, subtítulos, opciones del host, Expulsar y Recargar misión. Solo lo ves tú. F2 o B
-  lo cierran. Los colores solo pintan a Master Chief: las otras skins conservan los suyos.
+  armadura, skin, Ir junto a P2-P4, Reaparecer, Suicidarse, F6, subtítulos, opciones del
+  host, Reaparecer (un amigo vuelve al mapa), Teletransportar (un amigo viene a tu lado),
+  Matar (un amigo atascado reaparece), Expulsar y Recargar misión. Solo lo ves tú. F2,
+  Esc o B lo cierran. Los colores solo pintan a Master Chief: las otras skins conservan los suyos.
 
   En el panel:
   - Puntos de arriba: verde = listo (mod del juego, 4 jugadores, MCC, audio, video).
   - "Video a 30/60/120 FPS": más FPS = menos retraso pero más subida.
   - "Mostrar nombres sobre los jugadores": si no quedan justo, ajusta "FOV del juego".
   - "Jugador 1 a pantalla completa (F6 en el juego)": ves solo tu parte, estirada al monitor.
+  - "Los amigos pueden teletransportarse": deja que tus amigos usen "Ir junto a P1-P4".
+    Apagado de fábrica; tú siempre puedes.
   - "Cinemáticas completas para los amigos": durante las cinemáticas cada amigo ve la
     pantalla entera.
   - "Subtítulos para cada jugador": copia la línea de subtítulos de MCC en la parte de cada
@@ -87,8 +91,8 @@ un mando de Xbox o teclado y mouse. NO necesitas Halo.
      Si te conectas con la misión ya empezada, miras la pantalla entera hasta que el
      host la recargue (F2 > Recargar misión).
 
-  F2 ............. menú (color de armadura, skin, volumen, subtítulos, sensibilidad, controles,
-                   desconectar)
+  F2 ............. menú (ir junto a un jugador, reaparecer, suicidarse, color de armadura,
+                   skin, volumen, subtítulos, sensibilidad, controles, desconectar)
   F1 ............. estadísticas (ping, FPS del video, pérdidas)
   F3 ............. silenciar / activar el sonido del juego
   F11 / Alt+Enter  pantalla completa o ventana
@@ -100,6 +104,12 @@ Con TECLADO Y MOUSE: haz clic en el video para capturar el mouse.
 PC, en vez de mover el stick del mando. Si el host todavía no puede usarla, se usa el stick.
 Se activa cuando aparece tu personaje ("Mouse activado: puedes apuntar con el mouse").
 "Subtítulos" (F2): la línea de subtítulos en tu parte de la pantalla; desmárcala para quitarla.
+"Ir junto a P1-P4" (F2): apareces al lado de ese jugador (o en el asiento de al lado). Sirve si
+te quedas atascado, atrás o fuera del mapa. Solo funciona si el host marca "Los amigos pueden
+teletransportarse" (en su panel o su F2; apagado de fábrica). "Reaparecer" (F2): te vuelve a meter en el mapa
+si los demás no te ven o no recibes daño. "Suicidarse" (F2, pregunta antes): tu personaje
+muere y reaparece; funciona en cualquier momento, también en una cinemática. Los demás esperan
+a que termine la cinemática.
 
   WASD ............ moverse            Mouse ............ apuntar
   Clic izquierdo .. disparar           Clic derecho ..... granada
@@ -119,6 +129,9 @@ Problemas
      desde Radmin) y que el host tenga Co Op Evolved abierto en "Crear partida".
   "Esperando el video...": el host todavía no abrió MCC, o el mod no está instalado en
      su juego (su panel lo dice).
+  Escuchas el juego pero no llega el video: pídele al host que mire tu tarjeta en su panel.
+     Si muestra más de 0 fps, el firewall de tu PC lo bloquea: permite CoOpEvolved.exe en el
+     Firewall de Windows, con redes privadas y públicas marcadas.
   "Ese jugador ya está ocupado": otro amigo eligió tu número; elige otro.
   "Versiones distintas": el host y tú tienen que usar la misma versión; descárgala de nuevo.
   "Se perdió la conexión": el host cerró o se cortó Radmin; vuelve a Conectar.

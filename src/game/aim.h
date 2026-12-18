@@ -5,6 +5,8 @@
 // crece hacia la izquierda) y float altura (+ hacia arriba). Se encontraron con un diagnóstico que escribió +30°
 // y vio girar la cámara; el bloque parecido de cada 0x30 bytes es solo una copia que el juego rehace.
 // Se ubican comparando con la mira de cada jugador y se vuelven a buscar si dejan de coincidir (otro nivel).
+// Al terminar la partida (halo1.dll se carga otra vez o el motor borra su puntero) se sueltan enseguida: en esa
+// dirección ya puede haber cualquier otra cosa.
 // Solo se escriben esos 8 bytes de J2-J4: nada de mandos ni perfiles.
 
 void aim_start();  // hilo que ubica las cámaras

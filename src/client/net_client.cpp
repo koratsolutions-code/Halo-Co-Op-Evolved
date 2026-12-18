@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -24,6 +25,8 @@ Settings g_settings;
 std::thread g_thread;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_keyframe_wanted{false};
+// Menú F2: pedido pendiente para el host (acción << 8 | jugador destino; 0 = nada). Lo manda el hilo de red.
+std::atomic<uint32_t> g_action_pending{0};
 
 std::mutex g_frames_mutex;
 std::vector<VideoFrame> g_frames;
@@ -54,6 +57,7 @@ const char* reason_text(proto::Reason reason) {
     case proto::Reason::bad_player: return T("Invalid player number (it must be 2, 3 or 4).", "Número de jugador inválido (tiene que ser 2, 3 o 4).");
     case proto::Reason::kicked: return T("The host kicked you. You can connect again in a minute.", "El host te expulsó. Puedes volver a conectarte en un minuto.");
     case proto::Reason::host_closed: return T("The host closed Co Op Evolved.", "El host cerró Co Op Evolved.");
+    case proto::Reason::too_many: return T("This PC connected too many times in a few seconds. Wait 10 seconds and connect again.", "Este PC se conectó demasiadas veces en pocos segundos. Espera 10 segundos y vuelve a conectarte.");
     default: return T("Connection refused.", "Conexión rechazada.");
     }
 }
@@ -68,7 +72,27 @@ public:
         if (h.fragment_count == 0 || h.fragment_count > k_max_fragments || h.fragment_index >= h.fragment_count ||
             size == 0 || size > proto::k_video_payload)
             return false;
-        if (m_has_delivered && int32_t(h.frame_id - m_last_delivered) <= 0) return false;  // viejo o repetido
+        bool restarted = false;
+        if (m_has_delivered && int32_t(h.frame_id - m_last_delivered) <= 0) {
+            // Viejo o repetido. Pero si hace rato que solo llegan viejos, el juego del host se reinició y volvió a
+            // contar desde 1 (versiones hasta la 1.0.1): se empieza de nuevo.
+            if (now - m_last_new < 1000000) return false;
+            m_partials.clear();
+            m_has_delivered = false;
+            m_waiting_keyframe = restarted = true;
+        }
+        m_last_new = now;
+        if (add_fragment(h, payload, size, now)) return true;
+        return restarted;
+    }
+
+    bool waiting_keyframe() const { return m_waiting_keyframe; }
+    void set_waiting_keyframe() { m_waiting_keyframe = true; }
+    unsigned lost() const { return m_lost; }
+    unsigned delivered() const { return m_delivered; }
+
+private:
+    bool add_fragment(const proto::VideoHeader& h, const uint8_t* payload, size_t size, uint64_t now) {
         Partial& p = m_partials[h.frame_id];
         if (p.received.empty()) {
             p.received.assign(h.fragment_count, false);
@@ -128,12 +152,6 @@ public:
         return want_keyframe;
     }
 
-    bool waiting_keyframe() const { return m_waiting_keyframe; }
-    void set_waiting_keyframe() { m_waiting_keyframe = true; }
-    unsigned lost() const { return m_lost; }
-    unsigned delivered() const { return m_delivered; }
-
-private:
     static constexpr uint16_t k_max_fragments = 4096;  // ~4.8 MB: más que cualquier fotograma completo real
 
     struct Partial {
@@ -160,22 +178,66 @@ private:
     std::map<uint32_t, Partial> m_partials;
     bool m_has_delivered = false;
     uint32_t m_last_delivered = 0;
+    uint64_t m_last_new = 0;  // cuándo llegó el último fragmento que no era viejo
     bool m_waiting_keyframe = true;  // el primero que se muestra tiene que ser completo
     unsigned m_lost = 0;
     unsigned m_delivered = 0;
 };
 
-void run(Settings settings) {
+// getaddrinfo para UDP sobre IPv4. Con AI_NUMERICHOST solo convierte una IP escrita en números, al instante.
+bool lookup_ipv4(const std::string& text, int flags, sockaddr_in& out) {
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = flags;
     addrinfo* result = nullptr;
-    if (getaddrinfo(settings.host.c_str(), std::to_string(proto::k_port).c_str(), &hints, &result) != 0 || !result) {
-        set_status(NetState::failed, T("The host IP is not valid. Check that it is typed correctly.", "No se reconoce la IP del host. Revisa que esté bien escrita."));
+    if (getaddrinfo(text.c_str(), std::to_string(proto::k_port).c_str(), &hints, &result) != 0 || !result) return false;
+    out = *reinterpret_cast<sockaddr_in*>(result->ai_addr);
+    freeaddrinfo(result);
+    return true;
+}
+
+// Búsqueda del nombre del host en un hilo aparte. La comparten ese hilo y quien espera el resultado: la libera el
+// último que la suelta, así que quien espera puede irse cuando quiera.
+struct HostLookup {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool found = false;  // esto y address: los escribe el hilo antes de activar done; se leen solo después
+    sockaddr_in address{};
+    ~HostLookup() { CloseHandle(done); }
+};
+
+// Dirección del host a partir de lo que se escribió. false si no se reconoce o si se pidió parar (g_stop).
+bool resolve_host(const std::string& text, sockaddr_in& host) {
+    // Lo normal es una IP: no hay nada que consultar.
+    if (lookup_ipv4(text, AI_NUMERICHOST, host)) return true;
+    // Solo números y puntos pero mal escrita: tampoco es un nombre que se pueda buscar.
+    if (text.find_first_not_of("0123456789.") == std::string::npos) return false;
+    // Un nombre (o una IP con una letra de más): buscarlo puede tardar segundos y getaddrinfo no se puede
+    // interrumpir. Lo hace un hilo suelto con su copia del texto, y acá se espera de a 50 ms mirando g_stop, para
+    // que Cancelar o cerrar la ventana no se queden esperando. Si se abandona, ese hilo termina solo.
+    auto lookup = std::make_shared<HostLookup>();
+    std::thread([lookup, text] {
+        lookup->found = lookup_ipv4(text, 0, lookup->address);
+        SetEvent(lookup->done);
+    }).detach();
+    for (;;) {
+        DWORD waited = WaitForSingleObject(lookup->done, 50);
+        if (waited == WAIT_OBJECT_0) break;
+        if (waited != WAIT_TIMEOUT || g_stop) return false;
+    }
+    if (lookup->found) host = lookup->address;
+    return lookup->found;
+}
+
+void run(Settings settings) {
+    sockaddr_in host{};
+    if (!resolve_host(settings.host, host)) {
+        if (g_stop)
+            set_status(NetState::idle);  // cancelado mientras se buscaba el nombre: no hay error que mostrar
+        else
+            set_status(NetState::failed, T("The host IP is not valid. Check that it is typed correctly.", "No se reconoce la IP del host. Revisa que esté bien escrita."));
         return;
     }
-    sockaddr_in host = *reinterpret_cast<sockaddr_in*>(result->ai_addr);
-    freeaddrinfo(result);
 
     // Socket sin "connect": el video llega desde otro puerto del host (el del juego).
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -210,6 +272,7 @@ void run(Settings settings) {
              last_rate = now_us(), last_keyframe_request = 0, last_video = 0;
     uint32_t sequence = 0;
     unsigned sent = 0, video_bytes = 0, frames_completed = 0;
+    unsigned audio_before_video = 0;  // paquetes de sonido recibidos sin que haya llegado nunca video
     bool connected = false;
     std::string end_message;
     g_keyframe_wanted = false;
@@ -232,12 +295,22 @@ void run(Settings settings) {
             switch (header->type) {
             case proto::Type::welcome:
                 if (auto* welcome = proto::as<proto::Welcome>(buffer, size)) {
-                    if (!welcome->accepted) {
+                    // "Ocupado" en los primeros segundos puede ser por la conexión anterior de este mismo PC (otro
+                    // puerto): el host la da por perdida a los 3 s. "Demasiadas conexiones" se pasa solo a los 10 s.
+                    // Se sigue saludando en vez de fallar.
+                    uint64_t patience = welcome->reason == proto::Reason::slot_taken  ? 3500000
+                                        : welcome->reason == proto::Reason::too_many ? 11000000
+                                                                                     : 0;
+                    bool may_pass = now - start < patience;
+                    if (welcome->accepted) {
+                        if (!connected) {
+                            connected = true;
+                            set_status(NetState::connected);
+                        }
+                    } else if (!connected && !may_pass) {
+                        // (Ya conectado no se saluda más: un rechazo sería la respuesta atrasada a un saludo viejo.)
                         end_message = reason_text(welcome->reason);
                         g_stop = true;
-                    } else if (!connected) {
-                        connected = true;
-                        set_status(NetState::connected);
                     }
                 }
                 break;
@@ -251,6 +324,12 @@ void run(Settings settings) {
                     g_status.host_subtitles = pong->host_subtitles != 0;
                 }
                 break;
+            case proto::Type::host_rules:
+                if (auto* rules = proto::as<proto::HostRules>(buffer, size)) {
+                    std::lock_guard lock(g_mutex);
+                    g_status.can_teleport = rules->friends_teleport != 0;
+                }
+                break;
             case proto::Type::kicked:
                 if (auto* kicked = proto::as<proto::Kicked>(buffer, size)) end_message = reason_text(kicked->reason);
                 g_stop = true;
@@ -260,6 +339,7 @@ void run(Settings settings) {
                     auto* h = reinterpret_cast<const proto::AudioHeader*>(buffer);
                     audio_on_packet(h->sequence, reinterpret_cast<const uint8_t*>(buffer) + sizeof(proto::AudioHeader),
                                     size - sizeof(proto::AudioHeader));
+                    if (!last_video) ++audio_before_video;
                 }
                 break;
             case proto::Type::video:
@@ -324,6 +404,16 @@ void run(Settings settings) {
             next_send += k_send_interval_ms * 1000;
             if (next_send < now) next_send = now + k_send_interval_ms * 1000;
         }
+        // Menú F2: suicidarse / ir junto a otro. Dos veces con el mismo id (UDP); el host pasa uno solo.
+        if (uint32_t pending = g_action_pending.exchange(0); pending && connected) {
+            static uint32_t action_id = 0;
+            proto::PlayerAction action;
+            action.id = ++action_id;
+            action.action = proto::Action(pending >> 8);
+            action.target = uint8_t(pending & 0xFF);
+            send_message(action);
+            send_message(action);
+        }
         // Fotograma completo: si se perdió algo (con reintento si no llega), o si el decodificador lo pide.
         if (g_keyframe_wanted.exchange(false)) assembler.set_waiting_keyframe();
         if (assembler.waiting_keyframe() && last_video && now - last_keyframe_request > 300000) {
@@ -352,13 +442,24 @@ void run(Settings settings) {
             frames_completed = assembler.delivered();
             g_status.video_kbps = unsigned(video_bytes * 8 / 1000 / seconds);
             g_status.frames_lost = assembler.lost();
+            // Había video y hace más de 3 s que no llega nada: el juego del host se cerró o está cargando. La
+            // conexión sigue (el programa del host contesta los pings aunque MCC esté cerrado), así que hay que avisar.
+            g_status.video_stopped = last_video && now - last_video > 3000000;
+            // Unos 15 s de sonido (o sea, MCC está abierto y el mod tuvo tiempo de arrancar) y ni un paquete de
+            // video: el video sale del juego por otro puerto del host, y eso el firewall de este PC lo puede frenar
+            // aunque deje pasar lo demás.
+            g_status.video_blocked = !last_video && audio_before_video >= 1500;
             sent = 0;
             video_bytes = 0;
             last_rate = now;
         }
     }
 
-    if (connected && end_message.empty()) send_message(proto::Bye{});  // desconexión voluntaria
+    // Tres veces (UDP no asegura que llegue) y también si se cortó la conexión: si el host no se entera, el lugar
+    // sigue a nombre de esta conexión hasta 3 s y un reintento enseguida recibe "jugador ocupado". Si el host ya lo
+    // soltó (expulsión, cierre), ignora estos paquetes.
+    if (connected)
+        for (int i = 0; i < 3; ++i) send_message(proto::Bye{});
     closesocket(s);
     WSACloseEvent(readable);
     audio_reset();
@@ -411,4 +512,8 @@ void net_take_frames(std::vector<VideoFrame>& out) {
 
 void net_request_keyframe() {
     g_keyframe_wanted = true;
+}
+
+void net_player_action(proto::Action action, int target) {
+    g_action_pending = (uint32_t(action) << 8) | uint32_t(target & 0xFF);
 }

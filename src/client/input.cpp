@@ -12,6 +12,7 @@ static std::atomic<bool> g_captured{false};
 static std::atomic<long> g_mouse_dx{0}, g_mouse_dy{0};
 static std::atomic<bool> g_left_button{false}, g_right_button{false}, g_middle_button{false};
 static std::atomic<int> g_wheel{0};  // muescas pendientes: cada una es un toque de Y (cambiar arma)
+static int g_wheel_partial = 0;      // giro acumulado que todavía no llega a una muesca (solo el hilo de la ventana)
 
 void input_init(HWND window) {
     g_window = window;
@@ -38,7 +39,19 @@ void input_on_raw_input(LPARAM lparam) {
     if (f & RI_MOUSE_RIGHT_BUTTON_UP) g_right_button = false;
     if (f & RI_MOUSE_MIDDLE_BUTTON_DOWN) g_middle_button = true;
     if (f & RI_MOUSE_MIDDLE_BUTTON_UP) g_middle_button = false;
-    if (f & RI_MOUSE_WHEEL) g_wheel += 1;
+    if (f & RI_MOUSE_WHEEL) {
+        // El giro llega en fracciones de muesca (WHEEL_DELTA = una muesca): las ruedas de alta resolución y los
+        // touchpads mandan muchos eventos chicos por muesca, y contar uno por evento cambiaba de arma varias veces.
+        // Como mucho un toque por evento (dos muescas rápidas que llegan juntas siguen siendo un solo toque, como
+        // antes) y dos en espera: un giro largo no deja una cola de cambios de arma.
+        short delta = short(m.usButtonData);
+        if ((delta > 0) != (g_wheel_partial > 0)) g_wheel_partial = 0;  // cambió de sentido: se empieza de nuevo
+        g_wheel_partial += delta;
+        if (std::abs(g_wheel_partial) >= WHEEL_DELTA) {
+            g_wheel_partial = 0;
+            if (g_wheel < 2) ++g_wheel;
+        }
+    }
 }
 
 void input_set_captured(bool captured) {
@@ -56,6 +69,7 @@ void input_set_captured(bool captured) {
         g_left_button = g_right_button = g_middle_button = false;
         g_mouse_dx = g_mouse_dy = 0;
         g_wheel = 0;
+        g_wheel_partial = 0;
     }
 }
 
