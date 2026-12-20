@@ -7,6 +7,9 @@
 //   unit_suspended, unit_enter_vehicle (el asiento de al lado), unit_exit_vehicle y player_add_equipment.
 // - Si el motor crea a J3/J4 lejos de su compañero (en un punto de inicio libre), esperan congelados y van a su lado.
 // - Vigila las bajadas de vehículo que piden los guiones y a quien queda fuera del mapa fuera de una cinemática.
+// - Cuando el juego cambia de zona y baja a alguien de su vehículo, le lleva el vehículo y lo vuelve a sentar.
+// - Los guiones que esperan a todos no esperan a un amigo que se desconectó.
+// - Las caídas mortales de The Library y Two Betrayals matan a quien cae.
 // - Hace los pedidos del menú F2.
 // En los mapas con 4 puntos de inicio (mods), sus guiones ya manejan a J3/J4: ahí no se mueve a nadie.
 

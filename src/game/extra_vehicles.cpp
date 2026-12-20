@@ -4,7 +4,6 @@
 
 #include <windows.h>
 
-#include <cmath>
 #include <cstring>
 
 namespace {
@@ -74,14 +73,20 @@ bool functions_ok(uintptr_t halo1) {
            safe_read(halo1 + k_object_new_rva, b, sizeof(b)) && memcmp(b, k_object_new_bytes, sizeof(b)) == 0;
 }
 
-// Copia del vehículo (mismo tag y orientación) en otra posición. Solo desde el hilo del juego.
-uint32_t clone_vehicle(uintptr_t halo1, uint32_t source, const float position[3]) {
+// Copia del vehículo (mismo tag) en otra posición. level: derecho y mirando hacia ahí (nullptr: como el original). Solo
+// desde el hilo del juego.
+uint32_t clone_vehicle(uintptr_t halo1, uint32_t source, const float position[3], const float* level = nullptr) {
     uintptr_t object = halo1_object(source);
     uint32_t tag = 0;
     float forward[3], up[3];
     if (!object || !functions_ok(halo1) || !safe_read(object, &tag, sizeof(tag)) ||
         !safe_read(object + 0x30, forward, sizeof(forward)) || !safe_read(object + 0x3C, up, sizeof(up)))
         return k_none;
+    if (level) {
+        memcpy(forward, level, sizeof(forward));
+        up[0] = up[1] = 0;
+        up[2] = 1;
+    }
     alignas(16) uint8_t placement[0x90] = {};
     reinterpret_cast<PlacementNewFn>(halo1 + k_placement_new_rva)(placement, tag, k_none);
     memcpy(placement + 0x1C, position, sizeof(float) * 3);
@@ -95,21 +100,53 @@ bool position_of(uint32_t handle, float out[3]) {
     return object && safe_read(object + 0x18, out, sizeof(float) * 3);
 }
 
+// Two Betrayals: los cinco lugares donde la misión deja dos Banshees. Las copias van en lugares fijos, medidos en el
+// mapa: con suelo, sin rocas, árboles ni vehículos, y a más de 2 unidades de los originales. El guion crea el segundo
+// solo en cooperativa: cuando existe, aparecen las copias.
+struct BansheePair {
+    const char* second;
+    float forward[3];
+    float spots[2][3];
+};
+constexpr BansheePair k_banshee_pairs[] = {
+    {"fly_away_2", {1, 0, 0}, {{266.67f, -646.96f, 56.0f}, {271.4f, -647.0f, 56.3f}}},
+    {"ban_plat1_b", {-1, 0, 0}, {{251.9f, -642.1f, 103.6f}, {254.3f, -640.4f, 103.6f}}},
+    {"e50_a_ban_2", {1, 0, 0}, {{138.2f, -450.1f, 22.6f}, {138.6f, -446.6f, 22.6f}}},
+    {"ban_plat2_b", {0, 1, 0}, {{187.6f, -450.6f, 86.85f}, {191.9f, -452.6f, 86.85f}}},
+    {"e62_a_ban_2", {1, 0, 0}, {{26.2f, -45.9f, -0.3f}, {26.3f, -55.4f, -0.3f}}},
+};
+constexpr int k_pair_count = int(sizeof(k_banshee_pairs) / sizeof(k_banshee_pairs[0]));
+
+struct PairState {
+    int name = -1;             // índice de nombre del segundo Banshee
+    uint32_t source = k_none;  // el que ya tiene sus copias: si el guion lo crea de nuevo, es otro
+    uint32_t copies[2] = {k_none, k_none};
+    int32_t source_tick = 0, copy_ticks[2] = {};  // cuadro de la misión en que se anotó cada uno
+};
+
+bool same_tag(uint32_t a, uint32_t b) {
+    uintptr_t first = halo1_object(a), second = halo1_object(b);
+    uint32_t first_tag = k_none, second_tag = k_none;
+    return first && second && safe_read(first, &first_tag, sizeof(first_tag)) &&
+           safe_read(second, &second_tag, sizeof(second_tag)) && first_tag == second_tag;
+}
+
 // Estado por misión (solo del hilo del juego).
 struct Mission {
     char map[64] = {};
-    int jeep = -1, fly_away_1 = -1, fly_away_2 = -1;  // índices de nombre
-    ULONGLONG jeep_dropped_at = 0;                     // 0: todavía no lo soltó la nave
+    int jeep = -1;                  // índice de nombre
+    ULONGLONG jeep_dropped_at = 0;  // 0: todavía no lo soltó la nave
     bool jeep_done = false;
-    // De qué vehículo ya se hicieron copias: al reiniciar la misión el guion crea otro (otro handle) y se copia de
-    // nuevo; al volver a un checkpoint vuelve el mismo, con sus copias.
-    uint32_t jeep_source = k_none, banshee_source = k_none;
+    // De qué vehículo ya se hizo la copia: al reiniciar la misión el guion crea otro (otro handle) y se copia de nuevo; al
+    // volver a un checkpoint vuelve el mismo, con su copia.
+    uint32_t jeep_source = k_none;
     uint32_t jeep_carried = k_none;  // el Warthog que se vio dentro de la nave
+    PairState pairs[k_pair_count];
 } g_mission;
 
 }  // namespace
 
-void extra_vehicles_game_tick(uintptr_t halo1, int players) {
+void extra_vehicles_game_tick(uintptr_t halo1, int players, int32_t tick) {
     if (!halo1 || players < 3) return;
     char map[64] = {};
     safe_read(halo1 + k_current_map_rva, map, sizeof(map) - 1);
@@ -155,10 +192,6 @@ void extra_vehicles_game_tick(uintptr_t halo1, int players) {
             }
         }
     }
-    if (m.fly_away_2 < 0 && strcmp(map, "levels\\c40\\c40") == 0) {
-        m.fly_away_2 = name_index(halo1, map, "fly_away_2");
-        m.fly_away_1 = name_index(halo1, map, "fly_away_1");
-    }
     // Halo: 3 s después de que la nave suelta el Warthog (ya en el suelo), otro a 3,5 m a su costado.
     if (players >= 4 && m.jeep >= 0 && !m.jeep_done && m.jeep_dropped_at &&
         GetTickCount64() - m.jeep_dropped_at > 3000) {
@@ -179,26 +212,25 @@ void extra_vehicles_game_tick(uintptr_t halo1, int players) {
             log_write("Vehículos: no se encontró el Warthog soltado (handle %08X)", jeep);
         }
     }
-    // Two Betrayals: cuando existe el segundo Banshee, uno más por cada jugador extra, en la misma fila.
-    if (m.fly_away_2 >= 0) {
-        uint32_t second = named_object(halo1, m.fly_away_2);
-        float p2[3];
-        if (second != k_none && second != m.banshee_source && position_of(second, p2)) {
-            m.banshee_source = second;
-            float p1[3], step[3] = {0, 2.2f, 0};
-            uint32_t first = named_object(halo1, m.fly_away_1);
-            if (first != k_none && position_of(first, p1)) {
-                for (int i = 0; i < 3; ++i) step[i] = p2[i] - p1[i];
-                float length = std::sqrt(step[0] * step[0] + step[1] * step[1]);
-                if (length < 1.5f || length > 8.0f) step[0] = 0, step[1] = 2.2f, step[2] = 0;
-            }
-            int made = 0;
-            for (int n = 1; n <= players - 2; ++n) {
-                float spot[3] = {p2[0] + step[0] * n, p2[1] + step[1] * n, p2[2] + step[2] * n + 0.3f};
-                if (clone_vehicle(halo1, second, spot) != k_none) ++made;
-            }
-            log_write("Vehículos: %d Banshee extra para %d jugadores", made, players);
+    // Two Betrayals: al aparecer el segundo Banshee de cada par, uno más por cada jugador extra.
+    if (strcmp(map, "levels\\c40\\c40") != 0) return;
+    for (int i = 0; i < k_pair_count; ++i) {
+        const BansheePair& pair = k_banshee_pairs[i];
+        PairState& state = m.pairs[i];
+        if (state.name < 0) state.name = name_index(halo1, map, pair.second);
+        uint32_t second = named_object(halo1, state.name);
+        if (second == k_none || second == state.source || !halo1_object(second)) continue;
+        state.source = second;
+        state.source_tick = tick;
+        int made = 0;
+        for (int n = 0; n < players - 2 && n < 2; ++n) {
+            // Si el guion solo repuso uno destruido, la copia anterior sigue ahí.
+            if (same_tag(state.copies[n], second)) continue;
+            state.copies[n] = clone_vehicle(halo1, second, pair.spots[n], pair.forward);
+            state.copy_ticks[n] = tick;
+            if (state.copies[n] != k_none) ++made;
         }
+        log_write("Vehículos: %d Banshee extra para %d jugadores (%s)", made, players, pair.second);
     }
 }
 
@@ -209,5 +241,16 @@ void extra_vehicles_on_script_exit(uintptr_t halo1, uint32_t unit) {
         m.jeep_dropped_at = GetTickCount64();
         m.jeep_done = false;
         log_write("Vehículos: Halo, la nave soltó el Warthog");
+    }
+}
+
+// Se olvida lo que pasó después de ese cuadro: ya no existe, y el juego reparte otra vez los mismos handles.
+void extra_vehicles_reverted(int32_t tick) {
+    for (PairState& state : g_mission.pairs) {
+        // Anotado en ese mismo cuadro: el checkpoint pudo guardarse justo antes de las copias. Se mira de nuevo, y si ya
+        // estaban no se repiten.
+        if (state.source_tick >= tick) state.source = k_none;
+        for (int n = 0; n < 2; ++n)
+            if (state.copy_ticks[n] > tick) state.copies[n] = k_none;
     }
 }

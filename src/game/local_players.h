@@ -27,3 +27,6 @@ bool local_players_own_input();
 // deja su pantalla de carga encima).
 int local_players_waiting();
 void local_players_reload_mission();
+
+// true si ese jugador (2..4) no está conectado ahora, según Co Op Evolved Host. Con el host cerrado no se sabe: false.
+bool local_players_absent(int player);

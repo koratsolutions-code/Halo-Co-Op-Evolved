@@ -672,6 +672,11 @@ int local_players_waiting() {
     return connected > mission ? connected - mission : 0;
 }
 
+bool local_players_absent(int player) {
+    proto::VideoConfig config;
+    return player >= 2 && player <= k_players && video_config(config) && !config.targets[player - 2].active;
+}
+
 // Un doble clic (o volver a pedirlo mientras la misión todavía carga) no debe cargarla dos veces: mientras MCC
 // carga, el conteo de la misión aún es el viejo y "Recargar" seguiría disponible.
 void local_players_reload_mission() {

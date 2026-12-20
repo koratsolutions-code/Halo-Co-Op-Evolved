@@ -122,7 +122,7 @@ The original missions only have places for 2 players. With 3 or 4 players the mo
   a cutscene) also happens to player 3, and player 4 copies player 2 the same way.
 - **Respawn:** a dead player comes back in about 3 seconds, even during combat.
 - **Extra vehicles:** in *Halo*, with 4 players, a second Warthog appears next to the one the Pelican drops. In
-  *Two Betrayals* there is one extra Banshee for each player beyond 2.
+  *Two Betrayals* there is one extra Banshee for each player beyond 2, everywhere the mission leaves a pair.
 
 ### Game folder
 To find the game's `mcc\binaries\win64` folder: in Steam, right-click

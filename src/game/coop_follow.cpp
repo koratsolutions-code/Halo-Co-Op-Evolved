@@ -2,6 +2,7 @@
 #include "extra_vehicles.h"
 #include "halo1_load.h"
 #include "halo1_players.h"
+#include "local_players.h"
 #include "log.h"
 
 #include <windows.h>
@@ -71,6 +72,17 @@ constexpr uintptr_t k_suspend_eval_rva = 0xB1B3FC, k_suspend_rva = 0xB064B0;
 constexpr uintptr_t k_enter_eval_rva = 0xB1ABF0, k_enter_rva = 0xB062C4;
 constexpr uintptr_t k_exit_eval_rva = 0xB1AD84, k_exit_rva = 0xB06EC8;
 constexpr uintptr_t k_equipment_eval_rva = 0xB1DB54, k_equipment_rva = 0xAD0174;
+// Y tres del motor que fallan con 3 o 4 jugadores (ver cada desvío):
+//   traer a un jugador al cambiar de BSP  +0xAD2784 (ecx jugador, edx unidad que cruzó, r8 posición)
+//   volume_test_objects / _all            +0xC572B0 (cx volumen, edx lista, r8b = 1: todos) -> al
+//   damage_object                         +0xC58310 (ecx efecto, edx objeto)
+constexpr uintptr_t k_bring_rva = 0xAD2784, k_volume_list_rva = 0xC572B0, k_damage_rva = 0xC58310;
+constexpr uint8_t k_bring_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+                                     0x24, 0x18, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56};
+constexpr uint8_t k_volume_list_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+                                           0xEC, 0x20, 0x41, 0x8A, 0xD8, 0x8B, 0xC2, 0x0F};
+constexpr uint8_t k_damage_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x81,
+                                      0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05};
 constexpr uint8_t k_players_list_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
                                             0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xE8};
 constexpr uint8_t k_teleport_eval_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
@@ -107,8 +119,12 @@ constexpr uint8_t k_equipment_bytes[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x0
 // +0xBA83EC (ecx objeto): olvida la interpolación del objeto movido (object_teleport la llama después de moverlo).
 // +0xB359E8 object_set_position (ecx objeto, rdx posición, r8 adelante, r9 arriba): lo saca del mapa, lo mueve y lo
 //   vuelve a conectar.
+// +0xB721CC (cx volumen, edx objeto) -> al: si el centro del objeto está dentro de ese volumen del escenario.
 constexpr uintptr_t k_place_rva = 0xAD2920, k_detach_rva = 0xB07E54, k_activate_rva = 0xB3591C;
 constexpr uintptr_t k_interpolation_rva = 0xBA83EC, k_set_position_rva = 0xB359E8;
+constexpr uintptr_t k_in_volume_rva = 0xB721CC;
+constexpr uint8_t k_in_volume_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x32, 0xC0, 0x44, 0x0F,
+                                         0xB7, 0xD1, 0x83, 0xFA, 0xFF, 0x74, 0x3D, 0x0F};
 constexpr uint8_t k_place_bytes[] = {0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x4C,
                                      0x89, 0x40, 0x18, 0x89, 0x48, 0x08, 0x55, 0x53};
 constexpr uint8_t k_detach_bytes[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x44,
@@ -135,12 +151,17 @@ using EquipmentFn = void(__fastcall*)(uint32_t, uint16_t, uint8_t);
 using PlaceFn = uint8_t(__fastcall*)(uint32_t, uint32_t, const float*, uint8_t);
 using DetachFn = void(__fastcall*)(uint32_t, uint8_t, uint8_t, uint8_t);
 using ObjectFn = void(__fastcall*)(uint32_t);
+using BringFn = void(__fastcall*)(uint32_t, uint32_t, const float*);
+using VolumeListFn = uint8_t(__fastcall*)(uint16_t, uint32_t, uint8_t);
+using DamageFn = void(__fastcall*)(uint32_t, uint32_t);
+using InVolumeFn = uint8_t(__fastcall*)(uint16_t, uint32_t);
 using SetPositionFn = void(__fastcall*)(uint32_t, const float*, const float*, const float*);
 
 // ---- Datos de los objetos (desplazamientos dentro de sus datos) ----
 constexpr size_t k_flags_offset = 0x10;         // u32: 0x200000 = fuera del mapa (+0xB368B0 al conectarlo)
 constexpr size_t k_position_offset = 0x18;      // pies; relativa al vehículo si va sentado
 constexpr size_t k_velocity_offset = 0x24;
+constexpr size_t k_forward_offset = 0x30, k_up_offset = 0x3C, k_spin_offset = 0x48;  // orientación y giro
 constexpr size_t k_cluster_offset = 0x58;       // int16: zona del mapa (-1 sentado; fuera del mapa no se actualiza)
 constexpr size_t k_center_offset = 0x5C;        // centro del cuerpo, siempre en coordenadas del mundo
 constexpr size_t k_damage_flags_offset = 0xC2;  // u16: 4 muerto, 0x20 matar, 0x0800 invulnerable por un guion
@@ -160,6 +181,9 @@ constexpr size_t k_player_size = 0xC20, k_player_unit_offset = 0x64, k_player_de
 // Escenario: puntos de inicio de los jugadores (+0x354 cantidad, +0x358 puntero de tags; 0x34 bytes, posición en +0).
 constexpr size_t k_starts_count_offset = 0x354, k_starts_offset = 0x358, k_start_size = 0x34;
 
+// Escenario: volúmenes (+0x360 cantidad, +0x364 puntero de tags; 0x60 bytes, nombre en +4).
+constexpr size_t k_volumes_count_offset = 0x360, k_volumes_offset = 0x364, k_volume_size = 0x60;
+
 constexpr float k_lift = 0.35f;  // pies -> posición para +0xAD2920: radio 0,2 y 0,15 de margen (cae 0,15)
 constexpr float k_near = 3.0f;   // "junto a su compañero": a menos de 3 unidades (unos 9 m)
 
@@ -169,6 +193,8 @@ constexpr int32_t k_request_spacing = 15;    // como mucho un pedido cada medio 
 constexpr int32_t k_kill_watch = 90;         // se insiste con la marca de muerte durante 3 s
 constexpr int32_t k_outside_wait = 90;       // 3 s a pie fuera del mapa antes de volverlo a meter
 constexpr int32_t k_forgotten_wait = 150;    // 5 s congelado fuera de una cinemática sin motivo: se lo suelta
+constexpr int32_t k_absent_wait = 150;       // 5 s sin conexión: los guiones dejan de esperar a ese jugador
+constexpr int32_t k_convoy_expiry = 1350;    // 45 s para devolverle el vehículo a quien lo perdió al cambiar de zona
 
 // ---- Estado ----
 EvalFn g_original_teleport_eval = nullptr, g_original_facing_eval = nullptr, g_original_suspend_eval = nullptr;
@@ -179,6 +205,9 @@ SuspendFn g_original_suspend = nullptr;
 EnterFn g_original_enter = nullptr;
 ExitFn g_original_exit = nullptr;
 EquipmentFn g_original_equipment = nullptr;
+BringFn g_original_bring = nullptr;
+VolumeListFn g_original_volume_list = nullptr;
+DamageFn g_original_damage = nullptr;
 std::atomic<uintptr_t> g_halo1{0};
 std::atomic<bool> g_hooks_ready{false};  // todos los desvíos puestos en el halo1.dll cargado
 thread_local bool g_in_script = false;   // dentro de un comando de guion desviado
@@ -389,6 +418,21 @@ int scenario_starts(uintptr_t halo1, float out[][3], int max) {
     return n;
 }
 
+// Índice del volumen con ese nombre en la misión cargada (-1 si no está).
+int volume_index(uintptr_t halo1, const char* wanted) {
+    uintptr_t scenario = scenario_of(halo1);
+    int32_t count = scenario ? read_or<int32_t>(scenario + k_volumes_count_offset, 0) : 0;
+    int32_t pointer = scenario ? read_or<int32_t>(scenario + k_volumes_offset, 0) : 0;
+    if (count <= 0 || count > 1024 || !pointer) return -1;
+    uintptr_t base = uintptr_t(intptr_t(pointer)) - read_or<uintptr_t>(halo1 + k_tag_address_rva, 0) +
+                     read_or<uintptr_t>(halo1 + k_tag_memory_rva, 0);
+    for (int32_t i = 0; i < count; ++i) {
+        char name[33] = {};
+        if (safe_read(base + size_t(i) * k_volume_size + 4, name, 32) && strcmp(name, wanted) == 0) return i;
+    }
+    return -1;
+}
+
 bool on_start(uintptr_t halo1, const float feet[3]) {
     float starts[16][3];
     int n = scenario_starts(halo1, starts, 16);
@@ -520,6 +564,11 @@ bool place(const Engine& e, int player, uint32_t source, const float position[3]
     return read_unit(e, unit, &after) && !after.outside();
 }
 
+bool in_volume(const Engine& e, int volume, uint32_t object) {
+    return volume >= 0 && object_entry(e, object) && callable(k_in_volume_rva, k_in_volume_bytes) &&
+           reinterpret_cast<InVolumeFn>(e.halo1 + k_in_volume_rva)(uint16_t(volume), object) != 0;
+}
+
 // ---- Asientos ----
 // Asientos para el compañero en el Pelican, en orden de preferencia. En los mapas originales Master Chief solo tiene
 // animaciones para los asientos de pasajero delanteros (P-riderLF y P-riderRF) y el juego no deja subir a un asiento
@@ -566,6 +615,17 @@ int vehicle_seats(const Engine& e, uint32_t vehicle, uintptr_t* seats) {
     if (count <= 0 || count > 64 || pointer < k_tag_base) return 0;
     *seats = tag_data(e.halo1) + (pointer - k_tag_base);
     return count;
+}
+
+// Tipo de vehículo, de su definición (+0x2F4): 0 tanque, 1 Warthog, 3 naves, 4 Ghost, 5 Banshee, 6 torretas y cápsulas.
+int16_t vehicle_type(const Engine& e, uint32_t vehicle) {
+    uintptr_t data = object_data(e, vehicle);
+    uintptr_t definition = data ? tag_definition(e.halo1, read_or<uint32_t>(data, k_none)) : 0;
+    return definition ? read_or<int16_t>(definition + 0x2F4, -1) : int16_t(-1);
+}
+
+bool drivable(int16_t type) {  // los que manejan los jugadores
+    return type == 0 || type == 1 || type == 4 || type == 5;
 }
 
 bool seat_name_at(uintptr_t seats, int index, char name[32]) {
@@ -847,6 +907,7 @@ struct Hold {
     bool hidden = false;              // a pie, escondido dentro del vehículo de la referencia (o encima de la cápsula)
     int32_t next_try = 0, airborne_since = -1;
     int failures = 0, reason = 0;
+    bool parked = false;  // ya se lo sacó del punto de inicio, a la vista de la cinemática
 } g_hold[4];
 
 // Cada bajada que pide un guion se vigila (ver check_exits).
@@ -868,6 +929,38 @@ struct MapWatch {
 
 int32_t g_frozen_since[4] = {-1, -1, -1, -1};
 bool g_fresh[4] = {true, true, true, true};  // todavía no apareció (en esta misión, desde su muerte o un checkpoint)
+
+// Amigos que se desconectaron: su personaje sigue en la misión, pero los guiones no lo esperan (hooked_volume_list).
+struct Absence {
+    int32_t since = -1, next_look = 0;
+    bool gone = false;
+} g_absence[4];
+
+// ---- Vehículos que el motor deja atrás al cambiar de zona (hooked_bring) ----
+struct Rider {
+    int player = -1;
+    uint32_t unit = k_none;
+    char seat[32] = {};
+};
+struct Convoy {
+    uint32_t vehicle = k_none;
+    int16_t type = -1;
+    int32_t since = 0;
+    Rider riders[4];
+    int count = 0;
+} g_convoys[3];
+// Por dónde pasó, ya en la zona nueva, el vehículo de quien la cambió: ahí hay lugar y suelo seguros.
+struct RoadPoint {
+    float position[3], forward[3], up[3];
+    bool airborne;
+};
+constexpr int k_road_points = 24;
+struct Road {
+    uint32_t source = k_none, vehicle = k_none;
+    int32_t since = -1;
+    RoadPoint points[k_road_points] = {};  // del más nuevo al más viejo
+    int count = 0;
+} g_road;
 
 // ---- Pedidos del menú F2 ----
 enum RequestKind { k_no_request = 0, k_suicide = 1, k_teleport = 2, k_reappear = 3 };
@@ -1034,7 +1127,9 @@ void __fastcall hooked_suspend(uint32_t unit, uint8_t suspended) {
     }
     // Se suelta junto con su compañero solo si está con él. Si no (o si todavía tiene que ir a su lado por un
     // object_teleport de este cuadro), lo lleva hold_followers y después lo suelta.
-    if (!mine.suspended() || g_teleport_copy[follower].pending || !together(leader, mine)) return;
+    // Tampoco si esperó la cinemática en su mismo lugar (parked): suelto ahí quedaría dentro de él.
+    if (!mine.suspended() || g_teleport_copy[follower].pending || g_hold[follower].parked || !together(leader, mine))
+        return;
     set_suspended(mine, false);
     g_hold[follower] = {};
 }
@@ -1133,6 +1228,127 @@ void __fastcall hooked_equipment(uint32_t unit, uint16_t profile, uint8_t reset)
               follower + 1);
 }
 
+// Al cambiar de zona (BSP), el motor trae junto a quien la cruzó a todo el que no esté en el volumen del cambio, y a
+// quien va en otro vehículo lo baja antes: en la carrera final de The Maw, el cuarto jugador perdía su Warthog. Se anota
+// qué vehículo tenía y quiénes iban en él; run_convoys se lo lleva y los vuelve a sentar.
+void __fastcall hooked_bring(uint32_t player, uint32_t source, const float* position) {
+    Context c;
+    Unit before, leader, after;
+    Rider rider;
+    int p = int(player & 0xFFFF);
+    bool convoy_possible = g_hooks_ready && p < 4 && expected_halo1() && context_read(&c) && c.players >= 3 &&
+                           read_unit(c.e, source, &leader) && !leader.on_foot() &&
+                           drivable(vehicle_type(c.e, leader.parent));
+    bool seated = convoy_possible && read_unit(c.e, c.units[p], &before) && !before.on_foot() && !before.dead() &&
+                  before.state != k_state_exiting && leader.parent != before.parent &&
+                  drivable(vehicle_type(c.e, before.parent)) && seat_name(c.e, before, rider.seat);
+    g_original_bring(player, source, position);
+    if (!convoy_possible) return;
+    if (g_road.source != source || g_now < g_road.since || g_now - g_road.since > 30) {
+        g_road = Road{};  // lo de antes de este cambio ya no vale: puede ser de la otra zona
+        g_road.source = source;
+        g_road.vehicle = leader.parent;
+        g_road.since = g_now;
+    }
+    if (!seated || !read_unit(c.e, before.handle, &after) || !after.on_foot()) return;
+    Convoy* mine = nullptr;
+    for (Convoy& convoy : g_convoys)
+        if (convoy.count && convoy.vehicle == before.parent) mine = &convoy;
+    for (Convoy& convoy : g_convoys)
+        if (!mine && !convoy.count) mine = &convoy;
+    if (!mine) return;
+    if (!mine->count) {
+        *mine = Convoy{};
+        mine->vehicle = before.parent;
+        mine->type = vehicle_type(c.e, before.parent);
+    }
+    mine->since = g_now;
+    for (int i = 0; i < mine->count; ++i)
+        if (mine->riders[i].player == p) return;
+    if (mine->count >= 4) return;
+    rider.player = p;
+    rider.unit = before.handle;
+    mine->riders[mine->count++] = rider;
+    log_write("Zona nueva: el juego bajó a J%d de su vehículo (%s): se le lleva", p + 1, rider.seat);
+}
+
+// Los objetos de una lista de guion (ver reverse_players_list); -1 si no se pudo leer.
+int list_objects(uintptr_t halo1, uint32_t list, uint32_t out[16]) {
+    uintptr_t lists = read_or<uintptr_t>(halo1 + k_lists_rva, 0);
+    uintptr_t references = read_or<uintptr_t>(halo1 + k_list_references_rva, 0);
+    if (list == k_none || !lists || !references || (list & 0xFFFF) >= read_or<uint16_t>(lists + 0x20, 0)) return -1;
+    uint16_t reference_max = read_or<uint16_t>(references + 0x20, 0);
+    uintptr_t data = references + read_or<int32_t>(references + 0x34, 0);
+    uint32_t reference =
+        read_or<uint32_t>(lists + read_or<int32_t>(lists + 0x34, 0) + size_t(list & 0xFFFF) * 12 + 8, k_none);
+    int count = 0;
+    while (reference != k_none) {
+        if (count == 16 || (reference & 0xFFFF) >= reference_max) return -1;
+        uintptr_t entry = data + size_t(reference & 0xFFFF) * 12;
+        if (!safe_read(entry + 4, &out[count++], sizeof(uint32_t)) ||
+            !safe_read(entry + 8, &reference, sizeof(reference)))
+            return -1;
+    }
+    return count;
+}
+
+// volume_test_objects_all (players): puertas, ascensores y finales que esperan a TODOS. El personaje de un amigo que se
+// desconectó se queda donde estaba y la misión no seguía nunca: a ese no se lo espera.
+uint8_t __fastcall hooked_volume_list(uint16_t volume, uint32_t list, uint8_t all) {
+    uint8_t result = g_original_volume_list(volume, list, all);
+    if (!all || result || !g_hooks_ready) return result;
+    bool anyone_gone = false;
+    for (const Absence& absence : g_absence) anyone_gone = anyone_gone || absence.gone;
+    Context c;
+    uint32_t objects[16];
+    if (!anyone_gone || !expected_halo1() || !context_read(&c)) return result;
+    int count = list_objects(c.e.halo1, list, objects), present = 0;
+    for (int i = 0; i < count; ++i) {
+        int p = player_of_unit(c, objects[i]);
+        if (p >= 0 && g_absence[p].gone) continue;
+        if (!in_volume(c.e, int16_t(volume), objects[i])) return result;
+        ++present;
+    }
+    return present > 0 ? uint8_t(1) : result;
+}
+
+// ---- Caídas mortales ----
+// Volúmenes donde un guion mata solo a (player0) y (player1). Los demás jugadores podían quedar vivos en el fondo.
+struct KillZone {
+    const char* map;
+    const char* volume;
+    bool everyone;  // el guion tampoco mata bien a J1/J2
+};
+constexpr KillZone k_kill_zones[] = {
+    {"levels\\c20\\c20", "fall_killer1", false},
+    {"levels\\c20\\c20", "fall_killer2", false},
+    {"levels\\c20\\c20", "fall_killer3", false},
+    {"levels\\c20\\c20", "fall_killer4", false},
+    {"levels\\c20\\c20", "fall_killer5", false},
+    // Two Betrayals: caiga quien caiga, el guion mata a (player0), una sola vez (ver hooked_damage).
+    {"levels\\c40\\c40", "kill_box_1", true},
+};
+constexpr int k_kill_zone_count = int(sizeof(k_kill_zones) / sizeof(k_kill_zones[0]));
+int g_kill_volume[k_kill_zone_count] = {-1, -1, -1, -1, -1, -1};  // su índice en la misión cargada; -1: de otra misión
+
+// damage_object: en Two Betrayals, el daño del guion de kill_box_1 no le toca a J1 si el que cayó es otro (a ese lo mata
+// run_kill_zones).
+void __fastcall hooked_damage(uint32_t effect, uint32_t object) {
+    Context c;
+    if (g_hooks_ready && expected_halo1() && context_read(&c) && c.players >= 2) {
+        int p = player_of_unit(c, object);
+        for (int z = 0; p >= 0 && z < k_kill_zone_count; ++z) {
+            if (!k_kill_zones[z].everyone || g_kill_volume[z] < 0 || in_volume(c.e, g_kill_volume[z], object)) continue;
+            for (int q = 0; q < 4; ++q) {
+                if (q == p || !in_volume(c.e, g_kill_volume[z], c.units[q])) continue;
+                log_write("Caídas: cayó J%d y el guion iba a matar a J%d: no se lo mata", q + 1, p + 1);
+                return;
+            }
+        }
+    }
+    g_original_damage(effect, object);
+}
+
 // Crea el desvío (todavía sin activar: se activan todos juntos en hook_all, una sola pausa de los hilos del juego).
 template <typename Fn, size_t N>
 bool hook(uintptr_t halo1, uintptr_t rva, const uint8_t (&bytes)[N], void* detour, Fn* original, const char* what) {
@@ -1151,12 +1367,13 @@ bool hook(uintptr_t halo1, uintptr_t rva, const uint8_t (&bytes)[N], void* detou
 
 std::mutex g_hook_mutex;
 
-// Un segundo aviso de la misma carga (sin descargarla en el medio) encuentra nuestros saltos puestos en las 12 funciones.
+// Un segundo aviso de la misma carga (sin descargarla en el medio) encuentra nuestros saltos puestos en todas las funciones.
 bool hooks_in_place(uintptr_t halo1) {
     if (halo1 != g_halo1 || !g_hooks_ready) return false;
     constexpr uintptr_t k_targets[] = {k_players_list_rva, k_teleport_eval_rva, k_facing_eval_rva, k_teleport_rva,
                                        k_suspend_eval_rva, k_suspend_rva, k_enter_eval_rva, k_enter_rva,
-                                       k_exit_eval_rva, k_exit_rva, k_equipment_eval_rva, k_equipment_rva};
+                                       k_exit_eval_rva, k_exit_rva, k_equipment_eval_rva, k_equipment_rva,
+                                       k_bring_rva, k_volume_list_rva, k_damage_rva};
     for (uintptr_t rva : k_targets)
         if (read_or<uint8_t>(halo1 + rva, 0) != 0xE9) return false;
     return true;
@@ -1193,6 +1410,12 @@ void hook_all(uintptr_t halo1) {
               &g_original_equipment_eval, "player_add_equipment (guion)") && ok;
     ok = hook(halo1, k_equipment_rva, k_equipment_bytes, reinterpret_cast<void*>(&hooked_equipment),
               &g_original_equipment, "player_add_equipment") && ok;
+    ok = hook(halo1, k_bring_rva, k_bring_bytes, reinterpret_cast<void*>(&hooked_bring), &g_original_bring,
+              "traer jugadores al cambiar de zona") && ok;
+    ok = hook(halo1, k_volume_list_rva, k_volume_list_bytes, reinterpret_cast<void*>(&hooked_volume_list),
+              &g_original_volume_list, "volume_test_objects") && ok;
+    ok = hook(halo1, k_damage_rva, k_damage_bytes, reinterpret_cast<void*>(&hooked_damage), &g_original_damage,
+              "damage_object") && ok;
     MH_STATUS status = MH_ApplyQueued();
     if (status != MH_OK) log_write("J3/J4: no se pudieron activar los desvíos (%s)", MH_StatusToString(status));
     g_hooks_ready = ok && status == MH_OK;
@@ -1275,7 +1498,7 @@ void hold_reason(int player, int reason, const char* text, int leader) {
 // ella va sentada, se intenta una vez por vehículo sentarlos a su lado; si no hay asiento, viajan escondidos dentro
 // del vehículo (o encima de la cápsula criogénica, donde tapaban la salida). Si está congelada o fuera del mapa,
 // esperan. held[p] = true si se lo deja congelado a propósito.
-void hold_followers(const Context& c, int32_t now, bool held[4]) {
+void hold_followers(const Context& c, int32_t now, bool cinematic, bool held[4]) {
     if (!c.followers) return;
     for (int p = 2; p < 4; ++p) {  // solo J3/J4: J1/J2 son los que manejan los guiones
         Hold& h = g_hold[p];
@@ -1330,6 +1553,14 @@ void hold_followers(const Context& c, int32_t now, bool held[4]) {
         h.tried_vehicle = k_none;
         h.cryo = h.hidden = false;
         if (ref.suspended()) {
+            // En una cinemática el guion ya apartó a su compañero de la cámara; quien apareció después en el punto de
+            // inicio salía en ella (Keyes y The Maw). Se lo lleva al mismo lugar, tal cual: congelado no choca, y esa
+            // zona puede no estar cargada todavía (por eso no se usa place).
+            if (cinematic && !h.parked && !together(ref, u) && on_start(c.e.halo1, u.feet)) {
+                h.parked = true;
+                if (set_position(c.e, u.handle, ref.feet))
+                    log_write("J3/J4: J%d espera la cinemática junto a J%d, fuera de cámara", p + 1, leader + 1);
+            }
             hold_reason(p, 2, "espera congelado, como", leader);
             continue;
         }
@@ -1493,6 +1724,138 @@ void release_forgotten(const Context& c, int32_t now, bool cinematic, const bool
         set_suspended(u, false);
         activate(c.e, u.handle);
         log_write("J3/J4: J%d llevaba 5 s congelado fuera de una cinemática: se lo suelta", p + 1);
+    }
+}
+
+// ---- Amigos desconectados ----
+void watch_absence(const Context& c, int32_t now) {
+    for (int p = 1; p < 4; ++p) {
+        Absence& a = g_absence[p];
+        if (a.next_look > now + 15) a.next_look = now;  // volvió a un checkpoint
+        if (now < a.next_look) continue;
+        a.next_look = now + 15;
+        if (p >= c.players || !local_players_absent(p + 1)) {
+            if (a.gone) log_write("Jugadores: J%d volvió a conectarse: los guiones lo esperan otra vez", p + 1);
+            a.since = -1;
+            a.gone = false;
+            continue;
+        }
+        if (a.since < 0 || a.since > now) a.since = now;
+        if (a.gone || now - a.since < k_absent_wait) continue;
+        a.gone = true;
+        log_write("Jugadores: J%d no está conectado: los guiones que esperan a todos ya no lo esperan", p + 1);
+    }
+}
+
+// ---- Caídas mortales ----
+void run_kill_zones(const Context& c, int32_t now, const char* map, bool cinematic) {
+    if (cinematic || c.players < 2 || now % 5 != 0) return;
+    for (int z = 0; z < k_kill_zone_count; ++z) {
+        const KillZone& zone = k_kill_zones[z];
+        if (_stricmp(map, zone.map) != 0 || (!zone.everyone && !c.followers)) continue;
+        if (g_kill_volume[z] < 0) g_kill_volume[z] = volume_index(c.e.halo1, zone.volume);
+        for (int k = zone.everyone ? 0 : 2; k < c.roster_count; ++k) {
+            int p = c.roster[k];
+            Unit u;
+            if (!read_unit(c.e, c.units[p], &u) || u.dead() || (u.damage & k_kill_flag) != 0 ||
+                !in_volume(c.e, g_kill_volume[z], u.handle) || !mark_for_death(c.e, u.handle))
+                continue;
+            log_write("Caídas: J%d cayó en %s: muere, como en el guion", p + 1, zone.volume);
+        }
+    }
+}
+
+// ---- Vehículos que quedaron atrás al cambiar de zona ----
+void record_road(const Context& c) {
+    Unit leader;
+    if (!read_unit(c.e, g_road.source, &leader) || leader.on_foot() || leader.dead()) return;
+    g_road.vehicle = leader.parent;
+    uintptr_t data = object_data(c.e, leader.parent);
+    RoadPoint point;
+    if (!data || !safe_read(data + k_position_offset, point.position, sizeof(point.position)) ||
+        !safe_read(data + k_forward_offset, point.forward, sizeof(point.forward)) ||
+        !safe_read(data + k_up_offset, point.up, sizeof(point.up)) || !std::isfinite(point.position[0]) ||
+        !std::isfinite(point.position[1]) || !std::isfinite(point.position[2]) ||
+        (g_road.count && distance(g_road.points[0].position, point.position) < 0.8f))
+        return;
+    point.airborne = leader.airborne;
+    memmove(&g_road.points[1], &g_road.points[0], sizeof(g_road.points) - sizeof(g_road.points[0]));
+    g_road.points[0] = point;
+    if (g_road.count < k_road_points) ++g_road.count;
+}
+
+// Lugar libre de los demás jugadores y de sus vehículos.
+bool road_clear(const Context& c, const Convoy& convoy, const float spot[3], float gap) {
+    uintptr_t leader = g_road.vehicle != convoy.vehicle ? object_data(c.e, g_road.vehicle) : 0;
+    float position[3];
+    if (leader && safe_read(leader + k_center_offset, position, sizeof(position)) && distance(position, spot) < gap)
+        return false;
+    for (int q = 0; q < 4; ++q) {
+        bool rides = false;
+        for (int i = 0; i < convoy.count; ++i) rides = rides || convoy.riders[i].player == q;
+        Unit other;
+        if (rides || !read_unit(c.e, c.units[q], &other) || other.dead()) continue;
+        if (distance(other.center, spot) < (other.on_foot() ? 1.8f : gap)) return false;
+    }
+    return true;
+}
+
+void run_convoys(const Context& c, int32_t now, bool cinematic) {
+    bool any = false;
+    for (Convoy& convoy : g_convoys) {
+        if (!convoy.count) continue;
+        // Siguen los que están vivos y a pie (quien ya subió a otro vehículo se queda en ese).
+        int kept = 0;
+        for (int i = 0; i < convoy.count; ++i) {
+            Unit u;
+            const Rider rider = convoy.riders[i];
+            if (c.units[rider.player] == rider.unit && read_unit(c.e, rider.unit, &u) && !u.dead() && u.on_foot())
+                convoy.riders[kept++] = rider;
+        }
+        convoy.count = kept;
+        if (!kept) continue;
+        bool exists = object_data(c.e, convoy.vehicle) != 0;
+        if (cinematic || !exists || now - convoy.since > k_convoy_expiry) {
+            log_write("Zona nueva: no se pudo llevar el vehículo de J%d (%s)", convoy.riders[0].player + 1,
+                      cinematic ? "empezó una cinemática" : exists ? "no hubo lugar en 45 s" : "ya no existe");
+            convoy.count = 0;
+            continue;
+        }
+        any = true;
+    }
+    if (!any) return;
+    record_road(c);
+    if (!callable(k_set_position_rva, k_set_position_bytes)) return;
+    for (Convoy& convoy : g_convoys) {
+        if (!convoy.count) continue;
+        // Un Warthog mide unas 2 unidades. Primero se busca con margen; si el de adelante se detuvo, más cerca.
+        float gap = now - convoy.since < 90 ? 4.0f : 2.8f;
+        if (convoy.type == 0 || vehicle_type(c.e, g_road.vehicle) == 0) gap += 1.5f;  // el Scorpion es más largo
+        const RoadPoint* spot = nullptr;
+        for (int i = 0; i < g_road.count && !spot; ++i) {
+            const RoadPoint& point = g_road.points[i];
+            if ((!point.airborne || convoy.type == 5) && road_clear(c, convoy, point.position, gap)) spot = &point;
+        }
+        if (!spot) continue;
+        uintptr_t data = object_data(c.e, convoy.vehicle);
+        static const float k_still[3] = {};
+        safe_write(data + k_velocity_offset, k_still, sizeof(k_still));
+        safe_write(data + k_spin_offset, k_still, sizeof(k_still));
+        const float position[3] = {spot->position[0], spot->position[1], spot->position[2] + 0.1f};
+        reinterpret_cast<SetPositionFn>(c.e.halo1 + k_set_position_rva)(convoy.vehicle, position, spot->forward,
+                                                                        spot->up);
+        forget_interpolation(c.e, convoy.vehicle);
+        activate(c.e, convoy.vehicle);
+        for (int pass = 0; pass < 2; ++pass) {  // primero quien maneja
+            for (int i = 0; i < convoy.count; ++i) {
+                const Rider& rider = convoy.riders[i];
+                if ((strstr(rider.seat, "driver") != nullptr) != (pass == 0)) continue;
+                bool back = enter_seat(c.e, rider.unit, convoy.vehicle, rider.seat);
+                log_write("Zona nueva: J%d %s (%s)", rider.player + 1,
+                          back ? "volvió a su vehículo" : "no pudo volver a su vehículo", rider.seat);
+            }
+        }
+        convoy.count = 0;
     }
 }
 
@@ -1755,12 +2118,16 @@ void reset_watchers() {
         g_frozen_since[p] = -1;
         g_fresh[p] = true;
     }
+    for (Convoy& convoy : g_convoys) convoy = {};
+    g_road = {};
+    for (int& volume : g_kill_volume) volume = -1;
 }
 
 // fresh: otra misión u otra carga de halo1.dll. Si no, la misma misión volvió a su principio (al reiniciarla o al saltar
 // la primera cinemática de a10): lo que se pidió sigue en pie, salvo matar (se haría en la misión reiniciada).
 void start_mission(uintptr_t halo1, const char* map, int32_t ticks, bool fresh) {
     reset_watchers();
+    extra_vehicles_reverted(-1);
     for (int p = 0; p < 4; ++p) {
         g_trails[p] = {};
         g_last_action[p] = -1000;
@@ -1829,6 +2196,7 @@ void coop_follow_game_tick() {
         // Volvió a un checkpoint (o se saltó una cinemática): el estado se lee de nuevo del juego, y los lugares por
         // donde se caminó después ya no valen (pueden estar detrás de puertas que volvieron a cerrarse).
         reset_watchers();
+        extra_vehicles_reverted(ticks);
         for (Trail& trail : g_trails) trail = {};
         g_life.next_middle = ticks + 30;
         log_write("Misión: volvió a un punto anterior (cuadro %d -> %d)", g_life.ticks, ticks);
@@ -1853,7 +2221,7 @@ void coop_follow_game_tick() {
     }
     {
         Halo1Early early;
-        extra_vehicles_game_tick(halo1, c.players);
+        extra_vehicles_game_tick(halo1, c.players, ticks);
     }
     if (!expected_halo1()) return;
     bool cinematic = cinematic_in_progress(halo1);
@@ -1864,13 +2232,16 @@ void coop_follow_game_tick() {
     bool held[4] = {};
     if (c.followers) run_teleport_copies(c);
     first_appearance(c);
-    hold_followers(c, ticks, held);
+    hold_followers(c, ticks, cinematic, held);
     check_exits(c, ticks);
     // Solo con 3 o 4 jugadores: en el tutorial de a10 (1 jugador en Normal) Master Chief espera sentado en la cápsula
     // sin cinemática.
     if (c.players >= 3 && !c.four_starts) free_from_cryo(c, ticks, cinematic);
     keep_in_map(c, ticks, cinematic);
     release_forgotten(c, ticks, cinematic, held);
+    watch_absence(c, ticks);
+    run_kill_zones(c, ticks, map, cinematic);
+    run_convoys(c, ticks, cinematic);
     for (int p = 0; p < 4; ++p) {
         Unit u;
         if (read_unit(c.e, c.units[p], &u)) record_trail(p, u);

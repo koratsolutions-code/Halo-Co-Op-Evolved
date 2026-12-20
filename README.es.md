@@ -122,7 +122,7 @@ Las misiones originales solo tienen lugar para 2 jugadores. Con 3 o 4 jugadores 
   para una cinemática) también le pasa al jugador 3, y el 4 copia al 2 de la misma forma.
 - **Reaparecer:** un jugador muerto vuelve en unos 3 segundos, aunque haya combate.
 - **Vehículos extra:** en *Halo*, con 4 jugadores, aparece un segundo Warthog junto al que suelta el Pelican. En
-  *Two Betrayals* hay un Banshee extra por cada jugador después del segundo.
+  *Two Betrayals* hay un Banshee extra por cada jugador después del segundo, en cada lugar donde la misión deja dos.
 
 ### Carpeta del juego
 Para encontrar la carpeta `mcc\binaries\win64` del juego: en Steam, clic derecho en

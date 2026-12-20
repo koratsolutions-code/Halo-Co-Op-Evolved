@@ -3,6 +3,7 @@
 
 #include "host_menu.h"
 #include "coop_follow.h"
+#include "halo1_players.h"
 #include "local_players.h"
 #include "log.h"
 #include "p1_view.h"
@@ -416,7 +417,9 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
         ImGui::AlignTextToFramePadding();
         ImGui::Text("P%d", i + 2);
         ImGui::SameLine(60 * scale);
-        if (connected) {
+        // Si se desconectó con la misión empezada, su personaje sigue ahí: también se lo puede mover o matar.
+        bool in_mission = i + 2 <= split_player_count() && halo1_mission_loaded();
+        if (connected || in_mission) {
             // Botones a la derecha, cada uno del ancho de su texto: Reaparecer, Teletransportar, Matar, Expulsar.
             const char* reappear_label = T("Reappear", "Reaparecer");
             const char* teleport_label = T("Teleport", "Teletransportar");
@@ -432,11 +435,14 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
                                 ImVec2(ImGui::GetWindowPos().x + buttons_x - style.ItemSpacing.x,
                                        name_at.y + ImGui::GetFrameHeight()),
                                 true);
-            ImGui::TextColored(k_green, "%s", name[0] ? name : T("connected", "conectado"));
+            if (connected)
+                ImGui::TextColored(k_green, "%s", name[0] ? name : T("connected", "conectado"));
+            else
+                ImGui::TextColored(k_muted, "%s", T("not connected", "sin conectar"));
             ImGui::PopClipRect();
             ImGui::SameLine(buttons_x);
             ImGui::PushID(i);
-            ImGui::BeginDisabled(i + 2 > split_player_count());
+            ImGui::BeginDisabled(!in_mission);
             // Volver a meterlo en el mapa (si quedó invisible para los demás y sin recibir daño).
             if (ImGui::Button(reappear_label)) {
                 coop_follow_reappear(i + 2);
@@ -456,6 +462,7 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
+            ImGui::BeginDisabled(!connected);
             ImGui::PushStyleColor(ImGuiCol_Button, k_kick);
             if (ImGui::Button(kick_label)) {
                 g_kick = i + 2;
@@ -463,6 +470,7 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
                 ask_kick = true;
             }
             ImGui::PopStyleColor();
+            ImGui::EndDisabled();
             ImGui::PopID();
         } else {
             ImGui::TextColored(k_muted, "%s", T("not connected", "sin conectar"));
