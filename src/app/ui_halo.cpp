@@ -192,12 +192,14 @@ bool ui_halo_tab(const char* id, const char* label, const ImVec2& size, bool sel
     return pressed;
 }
 
+float ui_halo_logo_width(float height) { return height * k_ui_logo_w / k_ui_logo_h; }
+
 void ui_halo_logo(float height, const ImVec4& color) {
     if (!g_logo) {
         ImGui::TextColored(color, "HALO: CO OP EVOLVED");
         return;
     }
-    ImGui::Image(ImTextureID(g_logo), ImVec2(height * k_ui_logo_w / k_ui_logo_h, height), ImVec2(0, 0),
+    ImGui::Image(ImTextureID(g_logo), ImVec2(ui_halo_logo_width(height), height), ImVec2(0, 0),
                  ImVec2(1, 1), color);
 }
 

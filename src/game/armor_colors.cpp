@@ -54,6 +54,12 @@ bool painted_by_mod(const void* colors) {
     return memcmp(third, third + 3 * sizeof(float), 3 * sizeof(float)) == 0;
 }
 
+// El motor cambia los cuerpos de lugar en la memoria: justo antes de escribir se mira que ahí siga el de este jugador, o
+// el color podía caer en el de otro.
+bool write_colors(int player, uintptr_t biped, const void* colors) {
+    return halo1_player_biped(player) == biped && safe_write(biped + k_change_colors, colors, k_change_colors_size);
+}
+
 void update(Painted& painted, Clean& clean, int player, uint32_t color) {
     uintptr_t biped = halo1_player_biped(player);
     // Las skins conservan sus colores: el de armadura es solo para Master Chief (si alcanzó a pintarse antes de que
@@ -90,14 +96,14 @@ void update(Painted& painted, Clean& clean, int player, uint32_t color) {
             if (!painted.told) log_write("Colores: jugador %d volvió pintado, se devuelve su color", player + 1);
             painted.told = true;
         }
-        if (restore) safe_write(biped + k_change_colors, painted.original, sizeof(painted.original));
+        if (restore) write_colors(player, biped, painted.original);
         painted.color = 0;
         return;
     }
     // Los 4 colores con el elegido (así lo confirmó la prueba en el juego). Se reescribe solo si cambió.
     float current[12];
     if (!safe_read(biped + k_change_colors, current, sizeof(current))) return;
-    if (memcmp(current, wanted, sizeof(wanted)) != 0 && safe_write(biped + k_change_colors, wanted, sizeof(wanted))) {
+    if (memcmp(current, wanted, sizeof(wanted)) != 0 && write_colors(player, biped, wanted)) {
         if (painted.color != color) log_write("Colores: jugador %d de %08X", player + 1, color);
     }
     painted.color = color;

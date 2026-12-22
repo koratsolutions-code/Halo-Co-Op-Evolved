@@ -72,17 +72,22 @@ constexpr uintptr_t k_suspend_eval_rva = 0xB1B3FC, k_suspend_rva = 0xB064B0;
 constexpr uintptr_t k_enter_eval_rva = 0xB1ABF0, k_enter_rva = 0xB062C4;
 constexpr uintptr_t k_exit_eval_rva = 0xB1AD84, k_exit_rva = 0xB06EC8;
 constexpr uintptr_t k_equipment_eval_rva = 0xB1DB54, k_equipment_rva = 0xAD0174;
-// Y tres del motor que fallan con 3 o 4 jugadores (ver cada desvío):
+// Y cuatro del motor que fallan con 3 o 4 jugadores (ver cada desvío):
 //   traer a un jugador al cambiar de BSP  +0xAD2784 (ecx jugador, edx unidad que cruzó, r8 posición)
 //   volume_test_objects / _all            +0xC572B0 (cx volumen, edx lista, r8b = 1: todos) -> al
 //   damage_object                         +0xC58310 (ecx efecto, edx objeto)
+//   vehicle_load_magic                    +0xB067AC (ecx vehículo, rdx texto del asiento, r8d lista) -> ax subidos; solo la
+//                                         llama el comando de los guiones (+0xB1AF48)
 constexpr uintptr_t k_bring_rva = 0xAD2784, k_volume_list_rva = 0xC572B0, k_damage_rva = 0xC58310;
+constexpr uintptr_t k_load_rva = 0xB067AC;
 constexpr uint8_t k_bring_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
                                      0x24, 0x18, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56};
 constexpr uint8_t k_volume_list_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
                                            0xEC, 0x20, 0x41, 0x8A, 0xD8, 0x8B, 0xC2, 0x0F};
 constexpr uint8_t k_damage_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x81,
                                       0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05};
+constexpr uint8_t k_load_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57,
+                                    0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
 constexpr uint8_t k_players_list_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
                                             0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xE8};
 constexpr uint8_t k_teleport_eval_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
@@ -154,6 +159,7 @@ using ObjectFn = void(__fastcall*)(uint32_t);
 using BringFn = void(__fastcall*)(uint32_t, uint32_t, const float*);
 using VolumeListFn = uint8_t(__fastcall*)(uint16_t, uint32_t, uint8_t);
 using DamageFn = void(__fastcall*)(uint32_t, uint32_t);
+using LoadFn = uint16_t(__fastcall*)(uint32_t, const char*, uint32_t);
 using InVolumeFn = uint8_t(__fastcall*)(uint16_t, uint32_t);
 using SetPositionFn = void(__fastcall*)(uint32_t, const float*, const float*, const float*);
 
@@ -208,6 +214,7 @@ EquipmentFn g_original_equipment = nullptr;
 BringFn g_original_bring = nullptr;
 VolumeListFn g_original_volume_list = nullptr;
 DamageFn g_original_damage = nullptr;
+LoadFn g_original_load = nullptr;
 std::atomic<uintptr_t> g_halo1{0};
 std::atomic<bool> g_hooks_ready{false};  // todos los desvíos puestos en el halo1.dll cargado
 thread_local bool g_in_script = false;   // dentro de un comando de guion desviado
@@ -643,6 +650,17 @@ bool seat_name(const Engine& e, const Unit& u, char name[32]) {
     return index >= 0 && index < count && seat_name_at(seats, index, name);
 }
 
+// true si va en ese vehículo, en un asiento cuyo nombre contiene el texto (así elige asiento vehicle_load_magic).
+bool seated_in(const Engine& e, uint32_t unit, uint32_t vehicle, const char* text) {
+    Unit u;
+    char name[32], wanted[32];
+    if (!read_unit(e, unit, &u) || u.parent != vehicle || !seat_name(e, u, name) || strcpy_s(wanted, text) != 0)
+        return false;
+    _strlwr_s(name);
+    _strlwr_s(wanted);
+    return strstr(name, wanted) != nullptr;
+}
+
 // Lo sube al asiento con ese nombre (el juego no lo sube si está ocupado o no tiene animación: se mira si quedó).
 bool enter_seat(const Engine& e, uint32_t unit, uint32_t vehicle, const char* seat) {
     if (!g_original_enter) return false;
@@ -725,7 +743,11 @@ uintptr_t units_buffer(uintptr_t data) {
     return 0;
 }
 
-uintptr_t find_chief_animations(uintptr_t data) {
+// Definición del tag de esa clase y ese nombre (0 si la misión no lo tiene) y, si se pide, su handle.
+uintptr_t find_tag_named(uintptr_t data, uint32_t type, const char* wanted, uint32_t* handle) {
+    char name[64] = {};
+    const size_t length = strlen(wanted) + 1;
+    if (!data || length > sizeof(name)) return 0;
     uint32_t count = read_or<uint32_t>(data + 0x0C, 0);
     if (!count || count > 0x8000) return 0;
     static uint32_t entries[256][8];  // hilo del juego
@@ -733,12 +755,11 @@ uintptr_t find_chief_animations(uintptr_t data) {
         uint32_t n = count - first < 256 ? count - first : 256;
         if (!safe_read(data + 0x28 + size_t(first) * k_tag_entry_size, entries, size_t(n) * k_tag_entry_size)) return 0;
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t* entry = entries[i];  // +0 clase, +0x10 nombre, +0x14 definición
-            if (entry[0] != k_antr || entry[4] < k_tag_base || entry[5] < k_tag_base) continue;
-            char name[sizeof(k_chief_animations)] = {};
-            if (safe_read(data + (entry[4] - k_tag_base), name, sizeof(name)) &&
-                memcmp(name, k_chief_animations, sizeof(name)) == 0)
-                return data + (entry[5] - k_tag_base);
+            const uint32_t* entry = entries[i];  // +0 clase, +0x0C handle, +0x10 nombre, +0x14 definición
+            if (entry[0] != type || entry[4] < k_tag_base || entry[5] < k_tag_base) continue;
+            if (!safe_read(data + (entry[4] - k_tag_base), name, length) || memcmp(name, wanted, length) != 0) continue;
+            if (handle) *handle = entry[3];
+            return data + (entry[5] - k_tag_base);
         }
     }
     return 0;
@@ -755,7 +776,7 @@ bool add_middle_seats(uintptr_t halo1) {
     if (!m.definition) {
         if (g_now - m.searched_at < 30) return false;  // los tags pueden no estar todavía: se busca cada 1 s
         m.searched_at = g_now;
-        m.definition = find_chief_animations(data);
+        m.definition = find_tag_named(data, k_antr, k_chief_animations, nullptr);
         if (!m.definition) return false;
     }
     int32_t count = 0, pointer = 0;  // con signo, como lo lee el motor (ver units_buffer)
@@ -908,6 +929,7 @@ struct Hold {
     int32_t next_try = 0, airborne_since = -1;
     int failures = 0, reason = 0;
     bool parked = false;  // ya se lo sacó del punto de inicio, a la vista de la cinemática
+    bool away = false;    // escena final sin asiento para él: espera debajo del mapa, donde no se lo ve (hooked_load)
 } g_hold[4];
 
 // Cada bajada que pide un guion se vigila (ver check_exits).
@@ -1144,6 +1166,17 @@ bool copy_seat(const char* seat, char name[32]) {
     return name[0] != 0;
 }
 
+// Sienta al seguidor al lado de quien subió un guion, sin el delantero de enfrente: ahí puede ir el otro jugador.
+bool sit_follower(const Context& c, int leader, int follower, uint32_t vehicle, const char* seat) {
+    const char* used = nullptr;
+    if (!seat_beside(c.e, c.units[follower], vehicle, seat, false, &used)) return false;
+    Unit now;
+    if (read_unit(c.e, c.units[follower], &now)) set_suspended(now, false);
+    g_hold[follower] = {};
+    log_write("J3/J4: el guion subió a J%d al asiento %s: J%d al %s", leader + 1, seat, follower + 1, used);
+    return true;
+}
+
 void __fastcall hooked_enter(uint32_t unit, uint32_t vehicle, const char* seat) {
     if (!g_in_script || !seat) {
         g_original_enter(unit, vehicle, seat);
@@ -1173,15 +1206,7 @@ void __fastcall hooked_enter(uint32_t unit, uint32_t vehicle, const char* seat) 
         log_write("J3/J4: el guion metió a J%d en la cápsula criogénica: J%d espera encima", leader + 1, follower + 1);
         return;
     }
-    // Sin el delantero de enfrente: en el mismo cuadro el guion puede sentar ahí al otro jugador (b40).
-    const char* used = nullptr;
-    if (seat_beside(c.e, mine.handle, vehicle, name, false, &used)) {
-        Unit now;
-        if (read_unit(c.e, mine.handle, &now)) set_suspended(now, false);
-        hold = {};
-        log_write("J3/J4: el guion subió a J%d al asiento %s: J%d al %s", leader + 1, name, follower + 1, used);
-        return;
-    }
+    if (sit_follower(c, leader, follower, vehicle, name)) return;  // en el mismo cuadro sube al otro (b40)
     set_suspended(mine, true);
     hold = {};
     hold.hidden = true;  // hold_followers prueba otra vez, ya con todos los asientos que ocupó el guion
@@ -1292,10 +1317,122 @@ int list_objects(uintptr_t halo1, uint32_t list, uint32_t out[16]) {
     return count;
 }
 
+// vehicle_load_magic: los finales de Halo (Pelican) y de Keyes (dos Banshees) suben a (player0) y (player1) a su asiento,
+// vayan donde vayan. El motor solo usa asientos LIBRES: con J3 o J4 en uno de esos, J1 o J2 se quedaba a pie, fuera de la
+// escena; y a J3/J4 no los subía nadie.
+constexpr float k_below_map = 200.0f;  // tan abajo no hay mapa: el juego no dibuja lo que está fuera (ver Unit::outside)
+
+// El lugar de J3/J4 cuando el guion subió a 'leader': a su lado en el Pelican o, en una nave de un solo asiento, fuera de
+// la vista hasta que termine la misión.
+void load_follower(const Context& c, int leader, int follower, uint32_t vehicle, const char* seat) {
+    Unit mine, driver;
+    if (!read_unit(c.e, c.units[follower], &mine) || mine.dead()) return;
+    g_teleport_copy[follower] = {};
+    forget_exit(c, mine.handle);
+    if (mine.parent == vehicle || !detach(c.e, mine.handle)) return;
+    if (sit_follower(c, leader, follower, vehicle, seat)) return;
+    if (read_unit(c.e, mine.handle, &mine)) set_suspended(mine, true);
+    Hold& hold = g_hold[follower];
+    hold = {};
+    hold.hidden = true;
+    if (!seat_pair(seat) && read_unit(c.e, c.units[leader], &driver)) {
+        const float below[3] = {driver.center[0], driver.center[1], driver.center[2] - k_below_map};
+        hold.away = set_position(c.e, mine.handle, below);
+    }
+    log_write("J3/J4: el guion subió a J%d al asiento %s y J%d no cabe: espera %s", leader + 1, seat, follower + 1,
+              hold.away ? "fuera de la vista" : "escondido con él");
+}
+
+uint16_t __fastcall hooked_load(uint32_t vehicle, const char* seat, uint32_t list) {
+    Context c;
+    uint32_t objects[16];
+    char wanted[32], name[32];
+    Unit leader;
+    int k = -1;  // lugar en (players) de quien sube: 0 o 1
+    if (g_hooks_ready && expected_halo1() && context_read(&c) && c.followers &&
+        list_objects(c.e.halo1, list, objects) == 1)
+        k = roster_index(c, player_of_unit(c, objects[0]));
+    if (k < 0 || k > 1 || !copy_seat(seat, wanted) || !read_unit(c.e, objects[0], &leader) || leader.dead())
+        return g_original_load(vehicle, seat, list);
+    const int player = c.roster[k];
+    add_middle_seats(c.e.halo1);
+    forget_exit(c, leader.handle);
+    uint16_t loaded = g_original_load(vehicle, seat, list);
+    // No quedó en su asiento: lo ocupa otro. Se baja a quien va después en la lista: a J2 lo sube el comando siguiente
+    // del guion, y a J3/J4, load_follower.
+    bool moved[4] = {};
+    if (!seated_in(c.e, leader.handle, vehicle, wanted)) {
+        bool anyone = false;
+        for (int j = k + 1; j < c.roster_count; ++j) {
+            int p = c.roster[j];
+            if (!seated_in(c.e, c.units[p], vehicle, wanted) || !detach(c.e, c.units[p])) continue;
+            anyone = moved[p] = true;
+            log_write("J3/J4: J%d ocupaba el asiento %s que el guion le da a J%d: se lo deja", p + 1, wanted, player + 1);
+        }
+        if (anyone) loaded = g_original_load(vehicle, seat, list);
+    }
+    if (!read_unit(c.e, leader.handle, &leader) || leader.parent != vehicle || !seat_name(c.e, leader, name)) return loaded;
+    const int follower = follower_of(c, leader.handle);
+    for (int j = 2; j < c.roster_count; ++j) {
+        int p = c.roster[j];
+        if (p == follower || moved[p]) load_follower(c, player, p, vehicle, name);
+    }
+    return loaded;
+}
+
+// ---- Volúmenes que hieren ----
+// Un guion prueba uno por uno a (player0) y (player1) y hiere al que esté dentro: J3 y J4 no recibían nada. Se los prueba
+// junto con su compañero, en la misma llamada, así vale también lo que el guion esperó antes (cada 3 s en Halo; la puerta ya
+// cerrada en The Pillar of Autumn). Los hornos de The Maw no están: tampoco dañan a J2 y nadie queda atrapado ahí.
+struct HurtZone {
+    const char* map;
+    const char* volume;
+    const char* effect;  // el daño del guion; nullptr: muere
+};
+constexpr uint32_t k_jpt = 0x6A707421;  // 'jpt!': efecto de daño
+constexpr HurtZone k_hurt_zones[] = {
+    {"levels\\a30\\a30", "beam_emitter_killer_1", "effects\\damage effects\\shock explosion"},
+    {"levels\\a30\\a30", "beam_emitter_killer_2", "effects\\damage effects\\shock explosion"},
+    // Entre dos puertas que se cierran para siempre. Con J1 o J2 dentro, el guion vuelve al checkpoint; J3 y J4 mueren y
+    // reaparecen con su compañero.
+    {"levels\\a10\\a10", "blam_burn_trap", nullptr},
+};
+constexpr int k_hurt_zone_count = int(sizeof(k_hurt_zones) / sizeof(k_hurt_zones[0]));
+int g_hurt_volume[k_hurt_zone_count] = {-1, -1, -1};  // su índice en la misión cargada; -1: de otra misión
+
+void find_hurt_zones(uintptr_t halo1, const char* map) {
+    for (int z = 0; z < k_hurt_zone_count; ++z)
+        if (g_hurt_volume[z] < 0 && _stricmp(map, k_hurt_zones[z].map) == 0)
+            g_hurt_volume[z] = volume_index(halo1, k_hurt_zones[z].volume);
+}
+
+void hurt_follower(uint16_t volume, uint32_t list) {
+    const HurtZone* zone = nullptr;
+    for (int z = 0; z < k_hurt_zone_count; ++z)
+        if (g_hurt_volume[z] == int(volume)) zone = &k_hurt_zones[z];
+    Context c;
+    uint32_t objects[16];
+    if (!zone || !g_hooks_ready || !expected_halo1() || !context_read(&c) || !c.followers ||
+        list_objects(c.e.halo1, list, objects) != 1)
+        return;
+    int p = follower_of(c, objects[0]);
+    Unit u;
+    if (p < 0 || !read_unit(c.e, c.units[p], &u) || u.dead() || !in_volume(c.e, volume, u.handle)) return;
+    if (!zone->effect) {
+        if ((u.damage & k_kill_flag) == 0 && mark_for_death(c.e, u.handle))
+            log_write("Caídas: J%d quedó encerrado en %s: muere y reaparece", p + 1, zone->volume);
+        return;
+    }
+    uint32_t effect = k_none;
+    if (find_tag_named(tag_data(c.e.halo1), k_jpt, zone->effect, &effect) && effect != k_none)
+        g_original_damage(effect, u.handle);
+}
+
 // volume_test_objects_all (players): puertas, ascensores y finales que esperan a TODOS. El personaje de un amigo que se
 // desconectó se queda donde estaba y la misión no seguía nunca: a ese no se lo espera.
 uint8_t __fastcall hooked_volume_list(uint16_t volume, uint32_t list, uint8_t all) {
     uint8_t result = g_original_volume_list(volume, list, all);
+    if (!all) hurt_follower(volume, list);
     if (!all || result || !g_hooks_ready) return result;
     bool anyone_gone = false;
     for (const Absence& absence : g_absence) anyone_gone = anyone_gone || absence.gone;
@@ -1325,11 +1462,12 @@ constexpr KillZone k_kill_zones[] = {
     {"levels\\c20\\c20", "fall_killer3", false},
     {"levels\\c20\\c20", "fall_killer4", false},
     {"levels\\c20\\c20", "fall_killer5", false},
+    {"levels\\b30\\b30", "shafta_killer_trigger", false},
     // Two Betrayals: caiga quien caiga, el guion mata a (player0), una sola vez (ver hooked_damage).
     {"levels\\c40\\c40", "kill_box_1", true},
 };
 constexpr int k_kill_zone_count = int(sizeof(k_kill_zones) / sizeof(k_kill_zones[0]));
-int g_kill_volume[k_kill_zone_count] = {-1, -1, -1, -1, -1, -1};  // su índice en la misión cargada; -1: de otra misión
+int g_kill_volume[k_kill_zone_count] = {-1, -1, -1, -1, -1, -1, -1};  // su índice en la misión cargada; -1: de otra misión
 
 // damage_object: en Two Betrayals, el daño del guion de kill_box_1 no le toca a J1 si el que cayó es otro (a ese lo mata
 // run_kill_zones).
@@ -1373,7 +1511,7 @@ bool hooks_in_place(uintptr_t halo1) {
     constexpr uintptr_t k_targets[] = {k_players_list_rva, k_teleport_eval_rva, k_facing_eval_rva, k_teleport_rva,
                                        k_suspend_eval_rva, k_suspend_rva, k_enter_eval_rva, k_enter_rva,
                                        k_exit_eval_rva, k_exit_rva, k_equipment_eval_rva, k_equipment_rva,
-                                       k_bring_rva, k_volume_list_rva, k_damage_rva};
+                                       k_bring_rva, k_volume_list_rva, k_damage_rva, k_load_rva};
     for (uintptr_t rva : k_targets)
         if (read_or<uint8_t>(halo1 + rva, 0) != 0xE9) return false;
     return true;
@@ -1416,6 +1554,8 @@ void hook_all(uintptr_t halo1) {
               &g_original_volume_list, "volume_test_objects") && ok;
     ok = hook(halo1, k_damage_rva, k_damage_bytes, reinterpret_cast<void*>(&hooked_damage), &g_original_damage,
               "damage_object") && ok;
+    ok = hook(halo1, k_load_rva, k_load_bytes, reinterpret_cast<void*>(&hooked_load), &g_original_load,
+              "vehicle_load_magic") && ok;
     MH_STATUS status = MH_ApplyQueued();
     if (status != MH_OK) log_write("J3/J4: no se pudieron activar los desvíos (%s)", MH_StatusToString(status));
     g_hooks_ready = ok && status == MH_OK;
@@ -1520,6 +1660,8 @@ void hold_followers(const Context& c, int32_t now, bool cinematic, bool held[4])
             continue;
         }
         if (!ref.on_foot()) {
+            if (h.away && cinematic) continue;
+            h.away = false;
             if (h.tried_vehicle != ref.parent && now >= h.next_try) {
                 char seat[32] = {};
                 bool named = seat_name(c.e, ref, seat);
@@ -2121,6 +2263,7 @@ void reset_watchers() {
     for (Convoy& convoy : g_convoys) convoy = {};
     g_road = {};
     for (int& volume : g_kill_volume) volume = -1;
+    for (int& volume : g_hurt_volume) volume = -1;
 }
 
 // fresh: otra misión u otra carga de halo1.dll. Si no, la misma misión volvió a su principio (al reiniciarla o al saltar
@@ -2240,6 +2383,7 @@ void coop_follow_game_tick() {
     keep_in_map(c, ticks, cinematic);
     release_forgotten(c, ticks, cinematic, held);
     watch_absence(c, ticks);
+    if (ticks % 5 == 0) find_hurt_zones(halo1, map);
     run_kill_zones(c, ticks, map, cinematic);
     run_convoys(c, ticks, cinematic);
     for (int p = 0; p < 4; ++p) {

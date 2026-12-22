@@ -18,6 +18,7 @@ bool ui_halo_button(const char* key, const ImVec2& size, const ImVec4& color, fl
 bool ui_halo_tab(const char* id, const char* label, const ImVec2& size, bool selected);
 void ui_halo_set_tab_font(ImFont* font);
 void ui_halo_logo(float height, const ImVec4& color);
+float ui_halo_logo_width(float height);
 
 void ui_halo_background();  // degradado y hexágonos detrás de todo (cada fotograma, antes de la ventana)
 // Panel con esquinas recortadas y línea de color arriba. title_key: texto fijo del título o nullptr.

@@ -28,6 +28,7 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -363,6 +364,35 @@ void status_dot(const ImVec4& color, const char* text) {
     ui_halo_status(color, text);
 }
 
+// Lo que viene sigue en la misma fila si entra (ancho 'width'); si no, pasa a la de abajo.
+void flow(float width, float spacing) {
+    ImGui::SameLine(0, spacing);
+    if (ImGui::GetContentRegionAvail().x < width) ImGui::NewLine();
+}
+
+void flow_status(const ImVec4& color, const char* text) {
+    flow(18 + ImGui::CalcTextSize(text).x, 18);  // 18: el punto y su separación (ver ui_halo_status)
+    status_dot(color, text);
+}
+
+float checkbox_width(const char* label) {
+    return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
+}
+
+// Otra casilla en la fila de las anteriores, si entra.
+bool flow_checkbox(const char* label, bool* value) {
+    flow(checkbox_width(label), 36);
+    return ImGui::Checkbox(label, value);
+}
+
+// Texto gris que sigue en la fila, si entra.
+void flow_text(const ImVec4& color, const char* text) {
+    flow(ImGui::CalcTextSize(text).x, ImGui::GetStyle().ItemSpacing.x);
+    ImGui::TextColored(color, "%s", text);
+}
+
+float g_card_need = 0;  // alto que necesitó la tarjeta de jugador más alta del último cuadro
+
 // Cerrar el host (o pasarlo a "Unirse") desconecta a los amigos: con MCC abierto se pregunta antes. La segunda
 // ventana de host (g_inactive) no atiende a nadie, así que no pregunta.
 bool confirm_close() {
@@ -376,12 +406,18 @@ bool confirm_close() {
 }
 
 void draw_header() {
+    // El logo a la izquierda y las pestañas a la derecha. Si la ventana no da para los dos, el logo se achica; si
+    // quedaría demasiado chico, va en su propia fila, encima de las pestañas.
+    const float logo_ratio = ui_halo_logo_width(1), row_w = ImGui::GetContentRegionAvail().x;
+    const float beside_h = (row_w - ui_mode_tabs_width() - 24) / logo_ratio;
+    const bool own_row = beside_h < 24;
+    const float logo_h = std::floor(std::min(34.0f, own_row ? row_w / logo_ratio : beside_h));
     float y = ImGui::GetCursorPosY();
-    ImGui::SetCursorPosY(y + (k_tab_h - 34) / 2);
-    ui_halo_logo(34, k_text);
+    if (!own_row) ImGui::SetCursorPosY(y + (k_tab_h - logo_h) / 2);
+    ui_halo_logo(logo_h, k_text);
+    if (own_row) y = ImGui::GetCursorPosY();
     // Modo (crear partida / unirse) e idioma, arriba a la derecha.
-    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ui_mode_tabs_width());
-    ImGui::SetCursorPosY(y);
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - ui_mode_tabs_width(), y));
     if (ui_mode_tabs(true, &g_settings.lang, confirm_close)) {
         settings_save();
         apply_host_options();  // el menú F2 dentro del juego usa el mismo idioma
@@ -392,7 +428,7 @@ void draw_connection_card() {
     ui_halo_panel_begin("##connection", "connection");
     // Todo en una línea, centrado en la altura del botón Copiar.
     const float row_h = 34;
-    float row_y = ImGui::GetCursorPosY();
+    float row_x = ImGui::GetCursorPosX(), row_y = ImGui::GetCursorPosY();
     auto center = [&](float h) { ImGui::SetCursorPosY(row_y + (row_h - h) / 2); };
     center(22);
     ui_halo_text("radmin_ip", 22, k_text);
@@ -410,14 +446,20 @@ void draw_connection_card() {
         center(row_h);
         if (ui_halo_button("copy", ImVec2(110, row_h), k_blue)) ImGui::SetClipboardText(g_status.radmin_ip.c_str());
         ImGui::SameLine(0, 14);
+        char port[96];
+        snprintf(port, sizeof(port), T("UDP port %u  ·  give it to your friends", "puerto UDP %u  ·  pásasela a tus amigos"),
+                 proto::k_port);
+        if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(port).x) {  // no entra: en la línea de abajo
+            row_y += row_h;
+            ImGui::SetCursorPosX(row_x);
+        }
         center(ImGui::GetTextLineHeight());
-        ImGui::TextColored(k_muted, T("UDP port %u  ·  give it to your friends", "puerto UDP %u  ·  pásasela a tus amigos"),
-                           proto::k_port);
+        ImGui::TextColored(k_muted, "%s", port);
     }
     ImGui::SetCursorPosY(row_y + row_h + ImGui::GetStyle().ItemSpacing.y);
 
     ImGui::Separator();
-    // Estados en una línea.
+    // Estados en una línea (en más, si la ventana es angosta).
     switch (g_status.mod) {
     case ModState::installed: status_dot(k_green, T("Game mod", "Mod del juego")); break;
     case ModState::outdated: status_dot(k_orange, T("Game mod: update it", "Mod del juego: actualízalo")); break;
@@ -425,12 +467,9 @@ void draw_connection_card() {
     case ModState::game_not_found: status_dot(k_red, T("MCC not found in Steam", "No se encontró MCC en Steam")); break;
     case ModState::foreign: status_dot(k_red, T("Game mod: another mod's VERSION.dll", "Mod del juego: VERSION.dll de otro mod")); break;
     }
-    ImGui::SameLine(0, 18);
-    status_dot(k_green, T("4 players: built in", "4 jugadores: integrado"));  // los pone el mod del juego
-    ImGui::SameLine(0, 18);
-    status_dot(g_status.mcc_open ? k_green : k_muted, g_status.mcc_open ? T("MCC open", "MCC abierto") : T("MCC closed", "MCC cerrado"));
-    ImGui::SameLine(0, 18);
-    status_dot(g_status.audio ? k_green : k_muted, g_status.audio ? T("Audio active", "Audio activo") : T("Audio: waiting for MCC", "Audio: esperando a MCC"));
+    flow_status(k_green, T("4 players: built in", "4 jugadores: integrado"));  // los pone el mod del juego
+    flow_status(g_status.mcc_open ? k_green : k_muted, g_status.mcc_open ? T("MCC open", "MCC abierto") : T("MCC closed", "MCC cerrado"));
+    flow_status(g_status.audio ? k_green : k_muted, g_status.audio ? T("Audio active", "Audio activo") : T("Audio: waiting for MCC", "Audio: esperando a MCC"));
 
     // Video.
     char video[200];
@@ -456,12 +495,13 @@ void draw_connection_card() {
                  g_status.video.game_width, g_status.video.game_height);
         video_color = k_green;
     }
-    ImGui::SameLine(0, 18);
-    status_dot(video_color, video);
+    flow_status(video_color, video);
 
     ImGui::Separator();
+    const float gap = ImGui::GetStyle().ItemSpacing.x, row_w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 button(std::min(230.0f, (row_w - 2 * gap) / 3), 46);
     ImGui::BeginDisabled(g_status.mcc_open);
-    if (ui_halo_button("open_mcc", ImVec2(230, 46), k_blue)) {
+    if (ui_halo_button("open_mcc", button, k_blue)) {
         log_write("Abriendo MCC desde Steam");
         ShellExecuteW(nullptr, L"open", k_mcc_steam_url, nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -472,7 +512,7 @@ void draw_connection_card() {
     bool game_found = g_status.mod != ModState::game_not_found;
     ImGui::SameLine();
     ImGui::BeginDisabled(g_status.mcc_open || !game_found || g_status.mod == ModState::installed);
-    if (ui_halo_button("install_mod", ImVec2(230, 46), k_blue)) {
+    if (ui_halo_button("install_mod", button, k_blue)) {
         // Si en la carpeta hay un VERSION.dll de otro mod, se pregunta antes de reemplazarlo (se perdería).
         bool go = g_status.mod != ModState::foreign ||
                   MessageBoxW(g_window,
@@ -497,7 +537,7 @@ void draw_connection_card() {
     ImGui::BeginDisabled(g_status.mcc_open || !game_found || g_status.mod == ModState::not_installed ||
                          g_status.mod == ModState::foreign);
     {
-        if (ui_halo_button("remove_mod", ImVec2(230, 46), k_red)) {
+        if (ui_halo_button("remove_mod", button, k_red)) {
             int answer = MessageBoxW(
                 g_window,
                 T(L"Remove the mod from the game?\n\nDo it to play normal MCC with the anti-cheat on (online "
@@ -523,11 +563,12 @@ void draw_connection_card() {
         }
     }
     ImGui::EndDisabled();
-    // Dos líneas cortas al lado de los botones (sin pisar el selector de FPS de la derecha).
+    // Dos líneas cortas al lado de los botones (sin pisar el selector de FPS de la derecha) o debajo, si al lado quedarían
+    // muy apretadas.
     float combo_width = 170;
-    ImGui::SameLine();
+    if (row_w - 3 * (button.x + gap) - combo_width - 12 >= 400) ImGui::SameLine();
     float hint_x = ImGui::GetCursorPosX(), buttons_y = ImGui::GetCursorPosY();
-    ImGui::SetCursorPosY(buttons_y + 23 - ImGui::GetTextLineHeightWithSpacing());
+    ImGui::SetCursorPosY(buttons_y + std::max(0.0f, 23 - ImGui::GetTextLineHeightWithSpacing()));
     ImGui::BeginGroup();
     ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - combo_width - 12);
     ImGui::TextColored(k_muted, "%s",
@@ -589,17 +630,15 @@ void draw_name_tags_card() {
                                   "Ves solo tu parte de la pantalla, estirada a todo tu monitor. Tus amigos siguen\n"
                                   "recibiendo la suya. F6 lo activa y lo desactiva mientras juegas (los menús se usan\n"
                                   "mejor en pantalla dividida). Consejo: con más resolución en el juego se ve más nítido."));
-    ImGui::SameLine(0, 36);
-    if (ImGui::Checkbox(T("Full-screen cutscenes for friends", "Cinemáticas completas para los amigos"),
-                        &g_settings.full_cinematics)) {
+    if (flow_checkbox(T("Full-screen cutscenes for friends", "Cinemáticas completas para los amigos"),
+                      &g_settings.full_cinematics)) {
         apply_host_options();
         settings_save();
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", T("During cutscenes each friend sees the whole screen instead of their part.",
                                   "Durante las cinemáticas cada amigo ve la pantalla entera en vez de su parte."));
-    ImGui::SameLine(0, 36);
-    if (ImGui::Checkbox(T("Hide MCC subtitles", "Ocultar los subtítulos de MCC"), &g_settings.hide_subtitles)) {
+    if (flow_checkbox(T("Hide MCC subtitles", "Ocultar los subtítulos de MCC"), &g_settings.hide_subtitles)) {
         apply_host_options();
         settings_save();
     }
@@ -608,9 +647,8 @@ void draw_name_tags_card() {
                                   "Your MCC settings are not changed. Applies when a mission starts.",
                                   "MCC dibuja los subtítulos sobre toda la pantalla dividida, así que tus amigos los ven\n"
                                   "cortados. No cambia tu configuración de MCC. Vale al empezar una misión."));
-    ImGui::SameLine(0, 36);
     ImGui::BeginDisabled(g_settings.hide_subtitles);
-    if (ImGui::Checkbox(T("Subtitles for each player", "Subtítulos para cada jugador"), &g_settings.copy_subtitles)) {
+    if (flow_checkbox(T("Subtitles for each player", "Subtítulos para cada jugador"), &g_settings.copy_subtitles)) {
         apply_host_options();
         settings_save();
     }
@@ -681,6 +719,8 @@ void draw_player_card(int player, float width, float height) {
             apply_host_options();
             settings_save();
         }
+        const ImGuiStyle& style = ImGui::GetStyle();
+        g_card_need = std::max(g_card_need, ImGui::GetCursorPosY() - style.ItemSpacing.y + style.WindowPadding.y);
         ui_halo_panel_end();
         return;
     }
@@ -693,16 +733,22 @@ void draw_player_card(int player, float width, float height) {
 
     if (info.connected) {
         status_dot(k_green, info.nickname[0] ? info.nickname : T("(no name)", "(sin nombre)"));
-        ImGui::SameLine();
-        ImGui::TextColored(k_muted, "·  %s  ·", info.address);
+        char text[200];
+        snprintf(text, sizeof(text), "·  %s", info.address);
+        flow_text(k_muted, text);
+        const char* armor = armor_name(info.armor_color);
+        flow(ImGui::CalcTextSize("·").x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x * 2 +
+                 ImGui::CalcTextSize(armor).x,
+             ImGui::GetStyle().ItemSpacing.x);
+        ImGui::TextColored(k_muted, "·");
         ImGui::SameLine();
         ui_armor_swatch(info.armor_color);
         ImGui::SameLine();
-        ImGui::TextColored(k_muted, "%s", armor_name(info.armor_color));
+        ImGui::TextColored(k_muted, "%s", armor);
         if (info.skin > 0 && info.skin < k_skin_count) {
             char label[160];
-            ImGui::SameLine();
-            ImGui::TextColored(k_muted, "·  %s", ui_skin_label(info.skin, mission_skins(), label, sizeof(label)));
+            snprintf(text, sizeof(text), "·  %s", ui_skin_label(info.skin, mission_skins(), label, sizeof(label)));
+            flow_text(k_muted, text);
         }
         if (g_status.video_ok)
             ImGui::TextColored(k_muted, T("%u inputs/s  ·  video %u fps  ·  %.1f Mbps", "%u controles/s  ·  video %u fps  ·  %.1f Mbps"),
@@ -711,19 +757,20 @@ void draw_player_card(int player, float width, float height) {
         else
             ImGui::TextColored(k_muted, T("%u inputs/s  ·  no video yet", "%u controles/s  ·  sin video todavía"),
                                info.inputs_per_second);
-        if (info.direct_aim) {
-            ImGui::SameLine();
-            ImGui::TextColored(k_green, "%s", T("·  mouse aim", "·  mira con mouse"));
-        }
-        if (player > count)
+        if (info.direct_aim) flow_text(k_green, T("·  mouse aim", "·  mira con mouse"));
+        if (player > count) {
+            ImGui::PushTextWrapPos(0);
             ImGui::TextColored(k_orange, "%s",
                                T("Joined mid-mission: watching. To let them in: F2 > Reload Mission in the game.",
                                  "Entró con la misión empezada: mira. Para que entre: F2 > Recargar misión en el juego."));
+            ImGui::PopTextWrapPos();
+        }
     } else {
         status_dot(k_muted, T("Free", "Libre"));
         ImGui::TextColored(k_muted, "%s", T("Waiting for a friend to connect", "Esperando que se conecte un amigo"));
     }
 
+    g_card_need = std::max(g_card_need, ImGui::GetCursorPosY() + 36 + ImGui::GetStyle().WindowPadding.y);
     float button = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
     ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - 36 - ImGui::GetStyle().WindowPadding.y));
     if (ui_halo_button("move", ImVec2(button, 36), k_blue)) {
@@ -754,11 +801,11 @@ void draw_panel() {
     ImGui::Begin("##panel", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
-    // Todo en una columna centrada de ancho máximo, que entra en una pantalla sin desplazarse.
+    // Todo en una columna centrada de ancho máximo. Entra en una pantalla normal sin desplazarse; en una ventana baja (o
+    // con el zoom de Windows, que deja menos lugar) se desplaza con la rueda o con la barra.
     float column_w = std::min(1480.0f, ImGui::GetContentRegionAvail().x);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - column_w) / 2);
-    ImGui::BeginChild("##column", ImVec2(column_w, 0), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("##column", ImVec2(column_w, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     draw_header();
     if (g_inactive) {
         ImGui::TextColored(k_red, "%s",
@@ -775,7 +822,7 @@ void draw_panel() {
     // teletransporte: con una fila propia en "opciones" empujaba los botones de J3 y J4 fuera de la ventana.
     const char* teleport_label = T("Friends can teleport", "Los amigos pueden teletransportarse");
     const char* players_label = T("Players and test controls", "Jugadores y controles de prueba");
-    float teleport_w = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(teleport_label).x;
+    float teleport_w = checkbox_width(teleport_label);
     float title_y = ImGui::GetCursorPosY();
     ui_halo_text("admin_panel", 28, k_cyan);
     ImGui::SameLine(0, 14);
@@ -796,12 +843,15 @@ void draw_panel() {
                                   "Activado: tus amigos pueden usar \"Ir junto a P1-P4\" en su menú F2. Apagado: solo tú.\n"
                                   "Tú siempre puedes ir junto a un amigo o traerlo, desde tu menú F2 en el juego."));
     // Jugadores en cuadrícula 2x2, como la pantalla dividida, ocupando el alto que queda (como mínimo el que
-    // necesita la tarjeta del jugador 1: título y tres casillas).
+    // necesita la tarjeta del jugador 1, título y tres casillas, o la más alta del cuadro anterior).
     const ImGuiStyle& style = ImGui::GetStyle();
     float spacing = style.ItemSpacing.x;
     float card_w = (ImGui::GetContentRegionAvail().x - spacing) / 2;
     float card_min = 10 * 2 + 34 + ImGui::GetFrameHeight() * 3 + style.ItemSpacing.y * 4 + 6;
-    float card_h = std::max(card_min, (ImGui::GetContentRegionAvail().y - style.ItemSpacing.y) / 2);
+    card_min = std::max(card_min, g_card_need);
+    g_card_need = 0;
+    // Sin decimales: un resto de medio punto bastaba para mostrar la barra de desplazamiento sin necesidad.
+    float card_h = std::floor(std::max(card_min, (ImGui::GetContentRegionAvail().y - style.ItemSpacing.y) / 2));
     draw_player_card(1, card_w, card_h);
     ImGui::SameLine();
     draw_player_card(2, card_w, card_h);
@@ -832,7 +882,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-        info->ptMinTrackSize = POINT{820, 820};
+        info->ptMinTrackSize = POINT{820, 480};  // lo que no entra se alcanza desplazándose (ver draw_panel)
         return 0;
     }
     case WM_SYSCOMMAND:
