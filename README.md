@@ -417,6 +417,10 @@ Co Op Evolved has no accounts, no ads, no analytics and no servers of its own. V
 armor colors and skins only travel between the host's PC and the friends' PCs, through your own Radmin VPN
 network. Nothing is sent to the authors or to anyone else.
 
+## Thanks
+
+Thanks to MrSpearAttic, Red, Faxtron and Lordsbel for the testing <3
+
 ## Legal
 
 Halo: Co Op Evolved is a free fan project. It is not made, affiliated with or endorsed by Microsoft, Xbox Game

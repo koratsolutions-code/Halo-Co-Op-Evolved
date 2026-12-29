@@ -422,6 +422,10 @@ Co Op Evolved no tiene cuentas, publicidad, estadísticas de uso ni servidores p
 controles, los nombres, los colores y las skins solo viajan entre el PC del host y los de los amigos, por su propia
 red de Radmin VPN. No se envía nada a los autores ni a nadie más.
 
+## Agradecimientos
+
+Gracias a MrSpearAttic, Red, Faxtron y Lordsbel por las pruebas <3
+
 ## Aviso legal
 
 Halo: Co Op Evolved es un proyecto gratuito hecho por fans. No está hecho, afiliado ni respaldado por Microsoft,
