@@ -52,6 +52,9 @@ You need: MCC 1.3528 on Steam, an NVIDIA GPU, Radmin VPN and about 10 Mbps of up
   - Armor color: the Halo CE colors, "More colors..." (any color) and "Rainbow (Gaylo)".
   - Admin panel, one card per player: name, IP, inputs per second and video of each friend.
     "Move": tests that player's controls.  "Kick": disconnects them (they can return after a minute).
+    "Disable friendly fire" (each player, you too): that player can no longer hurt the other
+    players. Press it again to turn it back on. It works at once and is remembered.
+    Also in your F2 menu: "Friendly fire", P1-P4 (unticked = cannot hurt the others).
   - "Skin": look like another character (Marine, Elite...) while still being Master Chief.
     Only the skins of the loaded mission work. A new skin shows the next time you respawn.
 

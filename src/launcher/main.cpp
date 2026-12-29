@@ -56,6 +56,7 @@ struct HostSettings {
     bool copy_subtitles = true;   // la línea de subtítulos se copia en la parte de cada jugador
     bool p1_subtitles = true;     // esa copia también en la parte del jugador 1 (se ve con F6); solo en el menú F2
     bool friends_teleport = false;  // los amigos pueden usar "Ir junto a" en su menú F2 (el host siempre puede)
+    bool friendly_fire[4] = {true, true, true, true};  // jugadores 1..4: false si no puede herir a los otros
 };
 HostSettings g_settings;
 
@@ -101,6 +102,9 @@ void settings_load() {
     g_settings.copy_subtitles = GetPrivateProfileIntW(L"host", L"copy_subtitles", 1, ini.c_str()) != 0;
     g_settings.p1_subtitles = GetPrivateProfileIntW(L"host", L"p1_subtitles", 1, ini.c_str()) != 0;
     g_settings.friends_teleport = GetPrivateProfileIntW(L"host", L"friends_teleport", 0, ini.c_str()) != 0;
+    for (int p = 0; p < 4; ++p)
+        g_settings.friendly_fire[p] =
+            GetPrivateProfileIntW(L"host", (L"friendly_fire_" + std::to_wstring(p + 1)).c_str(), 1, ini.c_str()) != 0;
     g_lang = g_settings.lang;
 }
 
@@ -126,6 +130,9 @@ void settings_save() {
     WritePrivateProfileStringW(L"host", L"copy_subtitles", g_settings.copy_subtitles ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"host", L"p1_subtitles", g_settings.p1_subtitles ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"host", L"friends_teleport", g_settings.friends_teleport ? L"1" : L"0", ini.c_str());
+    for (int p = 0; p < 4; ++p)
+        WritePrivateProfileStringW(L"host", (L"friendly_fire_" + std::to_wstring(p + 1)).c_str(),
+                                   g_settings.friendly_fire[p] ? L"1" : L"0", ini.c_str());
 }
 
 void apply_host_options() {
@@ -141,6 +148,7 @@ void apply_host_options() {
     options.copy_subtitles = g_settings.copy_subtitles;
     options.p1_subtitles = g_settings.p1_subtitles;
     options.friends_teleport = g_settings.friends_teleport;
+    memcpy(options.friendly_fire, g_settings.friendly_fire, sizeof(options.friendly_fire));
     options.lang = g_settings.lang == Lang::es ? 1 : 0;
     net_server_set_host_options(options);
 }
@@ -149,8 +157,10 @@ void apply_host_options() {
 void apply_host_menu() {
     proto::HostMenu menu;
     proto::HostRules rules;
-    bool menu_changed = net_server_take_host_menu(menu), rules_changed = net_server_take_host_rules(rules);
-    if (!menu_changed && !rules_changed) return;
+    proto::FriendlyFire fire;
+    bool menu_changed = net_server_take_host_menu(menu), rules_changed = net_server_take_host_rules(rules),
+         fire_changed = net_server_take_friendly_fire(fire);
+    if (!menu_changed && !rules_changed && !fire_changed) return;
     if (menu_changed) {
         g_settings.armor_color = armor_sanitize(menu.armor_color);
         g_settings.skin = menu.skin < k_skin_count ? menu.skin : 0;
@@ -161,6 +171,8 @@ void apply_host_menu() {
         g_settings.copy_subtitles = menu.copy_subtitles != 0;
     }
     if (rules_changed) g_settings.friends_teleport = rules.friends_teleport != 0;
+    if (fire_changed)
+        for (int p = 0; p < 4; ++p) g_settings.friendly_fire[p] = !(fire.off & (1 << p));
     apply_host_options();
     settings_save();
 }
@@ -666,6 +678,32 @@ void draw_name_tags_card() {
 // Skins de la misión cargada (0: no se sabe).
 uint16_t mission_skins() { return g_status.video_ok ? g_status.video.skins_available : 0; }
 
+// Fuego amigo de un jugador, en la fila del título de su tarjeta (o debajo, si no entra). Encendido como una pestaña
+// elegida: puede herir a los otros.
+void friendly_fire_button(int player, float title_y) {
+    bool& on = g_settings.friendly_fire[player - 1];
+    ImVec2 size(314, 30);
+    const float x = ImGui::GetWindowContentRegionMax().x - size.x;
+    ImGui::SameLine(0, 18);
+    if (ImGui::GetCursorPosX() <= x) {
+        ImGui::SetCursorPos(ImVec2(x, title_y + 2));
+    } else {
+        ImGui::NewLine();
+        size.x = ImGui::GetContentRegionAvail().x;
+    }
+    if (ui_halo_tab("friendly_fire", on ? T("DISABLE FRIENDLY FIRE", "DESACTIVAR FRIENDLY FIRE")
+                                        : T("ENABLE FRIENDLY FIRE", "ACTIVAR FRIENDLY FIRE"), size, on)) {
+        on = !on;
+        apply_host_options();
+        settings_save();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(on ? T("Now P%d can hurt the other players.", "Ahora J%d puede herir a los otros jugadores.")
+                             : T("Now P%d cannot hurt the other players: shots, grenades, melee and vehicles.",
+                                 "Ahora J%d no puede herir a los otros jugadores: disparos, granadas, golpes ni vehículos."),
+                          player);
+}
+
 // Tarjeta de un jugador. player 1 es el host; 2-4 son los clientes.
 void draw_player_card(int player, float width, float height) {
     char id[16];
@@ -682,6 +720,7 @@ void draw_player_card(int player, float width, float height) {
     else if (count == 2) place = T("bottom", "abajo");
     else if (count == 3) place = player == 2 ? T("bottom left", "abajo izq.") : T("bottom right", "abajo der.");
     const char* tags[] = {"p1", "p2", "p3", "p4"};
+    const float title_y = ImGui::GetCursorPosY();
     ui_halo_text(tags[player - 1], 34, k_cyan);
     ImGui::SameLine(0, 14);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8);
@@ -691,6 +730,7 @@ void draw_player_card(int player, float width, float height) {
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8);
         ImGui::TextColored(k_muted, "·  %s", T("you, on this PC", "tú, en este PC"));
+        friendly_fire_button(player, title_y);
         // Etiquetas con la fuente de Halo, centradas en la altura de la casilla y alineadas en una columna.
         const float label_h = 22;
         float column = std::max({ui_halo_text_width("nickname", label_h), ui_halo_text_width("armor", label_h),
@@ -730,6 +770,7 @@ void draw_player_card(int player, float width, float height) {
     ImGui::SameLine();
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8);
     ImGui::TextColored(k_muted, T("·  Controller %d", "·  Mando %d"), pads_slot(player) + 1);
+    friendly_fire_button(player, title_y);
 
     if (info.connected) {
         status_dot(k_green, info.nickname[0] ? info.nickname : T("(no name)", "(sin nombre)"));

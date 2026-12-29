@@ -4,6 +4,7 @@
 #include "aim.h"
 #include "armor_colors.h"
 #include "coop_follow.h"
+#include "friendly_fire.h"
 #include "host_menu.h"
 #include "local_players.h"
 #include "log.h"
@@ -113,6 +114,7 @@ DWORD WINAPI init_thread(LPVOID) {
     skins_start();  // usa MinHook: después de MH_Initialize
     subtitles_start();
     coop_follow_start();  // usa MinHook
+    friendly_fire_start();  // usa MinHook
     return 0;
 }
 

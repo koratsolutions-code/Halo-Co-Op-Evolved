@@ -26,6 +26,7 @@ las pestañas de arriba a la derecha. Viene en **inglés** por defecto; cámbial
 - **Colores de armadura, skins y nombres** sobre cada jugador.
 - **Menú en el juego (F2)** para reaparecer, suicidarse o ir junto a otro jugador cuando alguien se atasca. El host
   también puede matar, teletransportar o expulsar a un amigo, y decide si los amigos pueden teletransportarse.
+- **Friendly fire por jugador**: el host elige quién puede herir a los demás.
 - **Cinemáticas y subtítulos** para cada jugador.
 - En **español e inglés**.
 
@@ -186,6 +187,8 @@ está conectado. Los cambios se guardan en el panel como si los hubieras hecho a
   <br><em>El menú F2 del host</em>
 </p>
 
+- **Friendly fire**, una casilla por jugador (P1 a P4): sin marcar, ese jugador ya no puede herir a los demás. Es lo mismo que
+  el botón del panel (ver *Panel del host*).
 - Junto a cada amigo: **Reaparecer** (lo vuelve a meter en el mapa), **Teletransportar** (lo trae a tu lado), **Matar**
   (su personaje muere y reaparece, para alguien que quedó atascado) y **Expulsar** (pregunta antes). **Recargar misión**
   deja entrar a los amigos que llegaron tarde.
@@ -261,7 +264,14 @@ Arriba: las pestañas **Crear partida | Unirse** y el idioma. Después **Conexi�
 MCC, FPS del video), **Opciones** y el **Panel de admin**, ordenado como la pantalla dividida: una tarjeta por
 jugador. Cada amigo conectado muestra su nombre,
 su IP, cuántos controles por segundo llegan (unos 250 es lo normal) y el video que recibe. **Expulsar** lo
-desconecta (puede volver a conectarse al cabo de un minuto). El panel guarda tu nickname, tu color de armadura, tu skin, el idioma,
+desconecta (puede volver a conectarse al cabo de un minuto).
+
+**Desactivar friendly fire**, en la tarjeta de cada jugador (también la tuya): los disparos, granadas, golpes y vehículos de ese
+jugador ya no hieren a los demás jugadores. Sigue hiriendo a enemigos, marines y a sí mismo, y los demás todavía
+pueden herirlo a él. Presiónalo otra vez para volver atrás. Vale al momento, también en plena misión, y también puedes cambiarlo en tu menú F2. Es del número de jugador, no
+de la persona: sigue igual si otro toma ese lugar, y para la próxima vez que jueguen.
+
+El panel guarda tu nickname, tu color de armadura, tu skin, el idioma,
 los FPS y lo de los nombres en `coopevolved-host.ini`, junto a `CoOpEvolved.exe`.
 
 ### Problemas comunes

@@ -48,6 +48,7 @@ add_library(CoOpEvolvedGame SHARED
     src/game/halo1_load.cpp
     src/game/halo1_players.cpp
     src/game/coop_follow.cpp
+    src/game/friendly_fire.cpp
     src/game/extra_vehicles.cpp
     src/game/armor_colors.cpp
     src/game/name_tags.cpp

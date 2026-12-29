@@ -26,6 +26,7 @@ It is a single program, `CoOpEvolved.exe`, for everyone: the host chooses **Host
 - **Armor colors, skins and names** over every player.
 - **In-game menu (F2)** to reappear, suicide or go to another player when someone gets stuck. The host can also
   kill, teleport or kick a friend, and decides whether friends can teleport.
+- **Friendly fire per player**: the host chooses who can hurt the other players.
 - **Cutscenes and subtitles** for every player.
 - In **English and Spanish**.
 
@@ -185,6 +186,8 @@ you had made them there.
   <br><em>The host's F2 menu</em>
 </p>
 
+- **Friendly fire**, one checkbox per player (P1 to P4): untick it and that player can no longer hurt the other players. It is
+  the same setting as the button in the panel (see *Host panel*).
 - Next to each friend: **Reappear** (puts them back on the map), **Teleport** (brings them next to you), **Kill** (their
   character dies and comes back, for someone who is stuck) and **Kick** (it asks first). **Reload Mission** lets in the
   friends who connected late.
@@ -258,7 +261,14 @@ allow `CoOpEvolved.exe` in *Windows Firewall → Allow an app*.
 At the top: the **Host a game | Join a game** tabs and the language. Then **Connection** (your Radmin IP, status,
 Open MCC, video FPS), **Options** and the **Admin panel**, laid out like the split screen: one card per player. Each connected friend shows their name, IP,
 how many control updates per second arrive (about 250 is normal) and the video they receive.
-**Kick** disconnects them (they can reconnect after a minute). The panel remembers your nickname, armor color, skin, language,
+**Kick** disconnects them (they can reconnect after a minute).
+
+**Disable friendly fire**, on each player's card (yours too): that player's shots, grenades, melee and vehicles no longer hurt
+the other players. They still hurt enemies, marines and themselves, and the others can still hurt them. Press it again
+to go back. It works at once, also mid-mission, and you can change it in your F2 menu too. It belongs to the player number, not to the person: it stays if someone else takes
+that place, and for the next time you play.
+
+The panel remembers your nickname, armor color, skin, language,
 FPS and name settings in `coopevolved-host.ini`, next to `CoOpEvolved.exe`.
 
 ### Common problems

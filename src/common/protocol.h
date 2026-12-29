@@ -45,6 +45,9 @@ enum class Type : uint8_t {
     // host -> cliente (con cada pong), launcher -> DLL y DLL -> launcher (local): lo que el host les permite a los
     // amigos. Tipo aparte para no agrandar Pong, VideoConfig ni HostMenu: las versiones anteriores lo ignoran.
     host_rules = 20,
+    // launcher -> DLL (con cada video_config) y DLL -> launcher (menú F2 del host), local: quién no puede herir a los
+    // otros jugadores. Tipo aparte por lo mismo que host_rules.
+    friendly_fire = 21,
 };
 
 enum class Action : uint8_t {
@@ -230,6 +233,11 @@ struct PlayerAction {
 struct HostRules {
     Header header{k_magic, Type::host_rules};
     uint8_t friends_teleport = 0;  // 1: los amigos pueden usar "Ir junto a". El host siempre puede.
+};
+
+struct FriendlyFire {
+    Header header{k_magic, Type::friendly_fire};
+    uint8_t off = 0;  // bit 0..3: jugadores 1..4 con el fuego amigo apagado
 };
 
 // El launcher lo manda al DLL apenas llega movimiento de un cliente: radianes a sumar a la cámara.

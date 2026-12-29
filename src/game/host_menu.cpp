@@ -3,6 +3,7 @@
 
 #include "host_menu.h"
 #include "coop_follow.h"
+#include "friendly_fire.h"
 #include "halo1_players.h"
 #include "local_players.h"
 #include "log.h"
@@ -65,6 +66,7 @@ struct Values {
     int skin = 0;
     bool p1_subtitles = true, name_tags = true, full_cinematics = true, hide_subtitles = false,
          copy_subtitles = true, friends_teleport = false;
+    unsigned friendly_fire = 0x0F;  // bit 0..3: jugadores 1..4 que pueden herir a los otros
 };
 Values g_shown, g_last_config;
 bool g_have_config = false;
@@ -79,6 +81,7 @@ Values from_config(const proto::VideoConfig& config, const proto::HostRules& rul
     v.hide_subtitles = config.hide_subtitles != 0;
     v.copy_subtitles = config.copy_subtitles != 0;
     v.friends_teleport = rules.friends_teleport != 0;
+    v.friendly_fire = ~friendly_fire_off() & 0x0Fu;
     return v;
 }
 
@@ -97,6 +100,7 @@ void adopt(const Values& incoming) {
         take(&Values::hide_subtitles);
         take(&Values::copy_subtitles);
         take(&Values::friends_teleport);
+        take(&Values::friendly_fire);
     }
     g_last_config = incoming;
     g_have_config = true;
@@ -129,6 +133,9 @@ void send_values() {
     proto::HostRules rules;
     rules.friends_teleport = g_shown.friends_teleport ? 1 : 0;
     send_to_launcher(rules);
+    proto::FriendlyFire fire;
+    fire.off = uint8_t(~g_shown.friendly_fire & 0x0Fu);
+    send_to_launcher(fire);
 }
 
 bool game_in_foreground() {
@@ -383,6 +390,7 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     section(T("Screen", "Pantalla"));
     bool full = p1_view_enabled();
     if (ImGui::Checkbox(T("Player 1 full screen (F6)", "Jugador 1 a pantalla completa (F6)"), &full)) p1_view_set(full);
+    ImGui::SameLine(0, 24 * scale);  // en la misma fila: a 1080p, con otra más, "Recargar misión" quedaba fuera
     changed |= ImGui::Checkbox(T("Show names over players", "Mostrar nombres sobre los jugadores"), &g_shown.name_tags);
     changed |= ImGui::Checkbox(T("Full-screen cutscenes for friends", "Cinemáticas completas para los amigos"),
                                &g_shown.full_cinematics);
@@ -406,6 +414,22 @@ bool draw_menu(const proto::VideoConfig& config, bool have_config, float scale) 
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", T("On: your friends can use \"Go to\" in their F2 menu. You always can.",
                                   "Activado: tus amigos pueden usar \"Ir junto a\" en su menú F2. Tú siempre puedes."));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Friendly fire");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Unticked: that player cannot hurt the other players.",
+                                  "Sin marcar: ese jugador no puede herir a los otros jugadores."));
+    for (int p = 0; p < 4; ++p) {
+        ImGui::SameLine(label_w + p * 110 * scale);
+        char label[16];
+        snprintf(label, sizeof(label), "P%d##fire", p + 1);
+        changed |= ImGui::CheckboxFlags(label, &g_shown.friendly_fire, 1u << p);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(g_shown.friendly_fire & (1u << p)
+                                  ? T("P%d can hurt the other players.", "P%d puede herir a los otros jugadores.")
+                                  : T("P%d cannot hurt the other players.", "P%d no puede herir a los otros jugadores."),
+                              p + 1);
+    }
     bool ask_kick = false;
     for (int i = 0; i < 3; ++i) {
         bool connected = have_config && config.targets[i].active;

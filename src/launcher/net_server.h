@@ -41,6 +41,7 @@ struct HostOptions {
     bool copy_subtitles = true;                   // copiar la línea de subtítulos en la parte de cada jugador
     bool p1_subtitles = true;                     // esa copia también en la parte del jugador 1 (con F6)
     bool friends_teleport = false;                // los amigos pueden usar "Ir junto a" (el host siempre puede)
+    bool friendly_fire[4] = {true, true, true, true};  // jugadores 1..4: false si no puede herir a los otros
     int lang = 0;                                 // idioma del panel (para el menú F2 dentro del juego)
 };
 void net_server_set_host_options(const HostOptions& options);
@@ -48,3 +49,4 @@ void net_server_set_host_options(const HostOptions& options);
 // Lo último que el host cambió en su menú F2 dentro del juego (true una vez por cada cambio).
 bool net_server_take_host_menu(proto::HostMenu& menu);
 bool net_server_take_host_rules(proto::HostRules& rules);
+bool net_server_take_friendly_fire(proto::FriendlyFire& fire);

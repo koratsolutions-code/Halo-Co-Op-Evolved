@@ -5,6 +5,7 @@
 #include "cinematic.h"
 #include "coop_follow.h"
 #include "encoder.h"
+#include "friendly_fire.h"
 #include "log.h"
 #include "skins.h"
 #include "split_layout.h"
@@ -190,6 +191,9 @@ void control_thread() {
                 std::lock_guard lock(g_config_mutex);
                 g_rules = *rules;
                 g_have_rules = true;
+            } else if (auto* fire = proto::as<proto::FriendlyFire>(buffer, size);
+                       fire && fire->header.type == proto::Type::friendly_fire) {
+                friendly_fire_set_off(fire->off);
             } else if (auto* aim = proto::as<proto::Aim>(buffer, size); aim && aim->header.type == proto::Type::aim) {
                 for (int i = 0; i < k_players; ++i)
                     if (aim->yaw[i] != 0 || aim->pitch[i] != 0) aim_apply(i + 2, aim->yaw[i], aim->pitch[i]);

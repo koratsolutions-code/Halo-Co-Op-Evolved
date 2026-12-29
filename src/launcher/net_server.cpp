@@ -98,6 +98,8 @@ proto::HostMenu g_host_menu;  // con g_mutex
 bool g_host_menu_pending = false;
 proto::HostRules g_host_rules;  // con g_mutex: lo último que llegó del menú F2 del host
 bool g_host_rules_pending = false;
+proto::FriendlyFire g_host_fire;  // con g_mutex: lo mismo
+bool g_host_fire_pending = false;
 
 // Expulsados hace poco (con g_mutex): su IP no puede volver a entrar durante un minuto. Sin contraseña, así un
 // desconocido de la red de Radmin no vuelve a tomar el lugar apenas lo echan; un amigo puede volver al rato.
@@ -218,6 +220,15 @@ proto::HostRules current_rules() {
     return rules;
 }
 
+// Con g_mutex tomado.
+void set_friendly_fire(const bool (&on)[4]) {
+    for (int p = 0; p < 4; ++p) {
+        if (on[p] != g_host_options.friendly_fire[p])
+            log_write("Fuego amigo de J%d: %s", p + 1, on[p] ? "activado" : "apagado");
+        g_host_options.friendly_fire[p] = on[p];
+    }
+}
+
 // Con g_mutex tomado. Le dice al DLL del juego a quién mandar cada cuadrante y qué nombres y colores poner.
 void send_video_config() {
     proto::VideoConfig config;
@@ -253,6 +264,11 @@ void send_video_config() {
            sizeof(game));
     proto::HostRules rules = current_rules();  // para la casilla del menú F2 del host
     sendto(g_socket, reinterpret_cast<const char*>(&rules), sizeof(rules), 0, reinterpret_cast<sockaddr*>(&game),
+           sizeof(game));
+    proto::FriendlyFire fire;
+    for (int p = 0; p < 4; ++p)
+        if (!g_host_options.friendly_fire[p]) fire.off |= uint8_t(1 << p);
+    sendto(g_socket, reinterpret_cast<const char*>(&fire), sizeof(fire), 0, reinterpret_cast<sockaddr*>(&game),
            sizeof(game));
 }
 
@@ -562,6 +578,20 @@ void server_thread() {
                         g_host_rules_pending = true;
                     }
                     break;
+                case proto::Type::friendly_fire:
+                    // Vale ya, en plena pelea: no espera a que el panel lo guarde ni al próximo envío periódico.
+                    if (auto* m = proto::as<proto::FriendlyFire>(buffer, size);
+                        m && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                        g_host_fire = *m;
+                        g_host_fire_pending = true;
+                        bool on[4];
+                        for (int p = 0; p < 4; ++p) on[p] = !(m->off & (1 << p));
+                        if (memcmp(on, g_host_options.friendly_fire, sizeof(on)) != 0) {
+                            set_friendly_fire(on);
+                            send_video_config();
+                        }
+                    }
+                    break;
                 case proto::Type::host_kick:
                     // Se expulsa aquí mismo, no cuando el panel lo atienda: con un cuadro de mensaje abierto el
                     // panel no atiende nada, y al cerrarlo el expulsado sería quien estuviera entonces en ese lugar.
@@ -728,6 +758,7 @@ void net_server_set_host_options(const HostOptions& options) {
     std::lock_guard lock(g_mutex);
     if (options.friends_teleport != g_host_options.friends_teleport)
         log_write("Teletransporte de los amigos: %s", options.friends_teleport ? "permitido" : "apagado");
+    set_friendly_fire(options.friendly_fire);
     g_host_options = options;
     g_host_options.host_name[sizeof(g_host_options.host_name) - 1] = '\0';
 }
@@ -745,6 +776,14 @@ bool net_server_take_host_rules(proto::HostRules& rules) {
     if (!g_host_rules_pending) return false;
     g_host_rules_pending = false;
     rules = g_host_rules;
+    return true;
+}
+
+bool net_server_take_friendly_fire(proto::FriendlyFire& fire) {
+    std::lock_guard lock(g_mutex);
+    if (!g_host_fire_pending) return false;
+    g_host_fire_pending = false;
+    fire = g_host_fire;
     return true;
 }
 
